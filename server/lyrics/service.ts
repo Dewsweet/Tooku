@@ -57,7 +57,7 @@ export function createLyricsService(options: { providers?: LyricProvider[]; file
     for (const id of ids) {
       const query = keyword?.trim() || `${track.title} ${track.artists.join(' ')}`.trim();
       const titleOnly = track.title.replace(/\([^)]*\)|（[^）]*）|\[[^\]]*\]/g, '').trim();
-      const key = `search:v3:${id}:${JSON.stringify([query, track])}`;
+      const key = `search:v4:${id}:${JSON.stringify([query, track])}`;
       const saved = !refresh && cache.get(key, now());
       try {
         let candidates: import('../../src/domain/lyrics/types.ts').LyricCandidate[];
@@ -70,7 +70,7 @@ export function createLyricsService(options: { providers?: LyricProvider[]; file
               return found.slice(0, 10);
             };
             const found = await read(query);
-            if (id === 'netease' && titleOnly && titleOnly !== query && !found.some((candidate) => canUseLyricCandidate(track, candidate)) && !signal.aborted) {
+            if ((id === 'netease' || id === 'qq') && titleOnly && titleOnly !== query && !found.some((candidate) => canUseLyricCandidate(track, candidate)) && !signal.aborted) {
               try {
                 const extra = await read(titleOnly);
                 return rankCandidates(track, [...new Map([...found, ...extra].map((candidate) => [candidate.id, candidate])).values()]).slice(0, 10);

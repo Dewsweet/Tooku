@@ -76,9 +76,47 @@ export function createProviders(fetcher: typeof fetch = fetch): LyricProvider[] 
   }, {
     id: 'qq',
     async search(keyword, signal) {
-      const data = await request('c.y.qq.com', '/soso/fcgi-bin/client_search_cp', { format: 'json', w: keyword, p: '1', n: '10', cr: '1', t: '0' }, signal); check(data, 0);
-      const songs = object(object(data.data).song); if (!Array.isArray(songs.list)) throw new LyricsError('protocol');
-      return list(songs.list).map((s) => ({ provider: 'qq', id: string(s.songmid ?? s.mid), title: string(s.songname ?? s.name), artists: list(s.singer).map((a) => string(a.name)).slice(0, 20), album: string(s.albumname ?? object(s.album).name), durationMs: duration(s.interval, 1000), releaseDate: catalogReleaseDate(s.time_public) }));
+      const data = await request('c.y.qq.com', '/splcloud/fcgi-bin/smartbox_new.fcg', { format: 'json', key: keyword }, signal); check(data, 0);
+      if (!record(data.data)) throw new LyricsError('protocol');
+      const songBox = object(data.data.song);
+      if (songBox.itemlist !== undefined && !Array.isArray(songBox.itemlist)) throw new LyricsError('protocol');
+      const items = list(songBox.itemlist).filter((item) => /^[a-zA-Z0-9]{1,80}$/.test(string(item.mid))).slice(0, 10);
+      const details = new Map<string, Record<string, unknown>>();
+      if (items.length && !signal.aborted) {
+        const payload: Record<string, unknown> = { comm: { ct: 24, cv: 4747474, format: 'json' } };
+        items.forEach((item, index) => {
+          payload[`req_${index}`] = { module: 'music.pf_song_detail_svr', method: 'get_song_detail_yqq', param: { song_mid: string(item.mid) } };
+        });
+        try {
+          const detailResult = await request('u.y.qq.com', '/cgi-bin/musicu.fcg', { format: 'json', data: JSON.stringify(payload) }, signal);
+          check(detailResult, 0);
+          items.forEach((item, index) => {
+            const reply = object(detailResult[`req_${index}`]);
+            if (reply.code === 0) {
+              const info = object(object(reply.data).track_info);
+              if (string(info.mid) === string(item.mid)) details.set(string(item.mid), info);
+            }
+          });
+        } catch (error) {
+          if (error instanceof LyricsError && error.code === 'rate-limited') throw error;
+          // Preserve usable smartbox candidates when optional track detail enrichment is unavailable.
+        }
+      }
+      return items.map((item) => {
+        const mid = string(item.mid);
+        const info = details.get(mid);
+        const singers = info ? list(info.singer).map((a) => string(a.name)).filter(Boolean).slice(0, 20) : [];
+        const fallbackSinger = string(item.singer).trim();
+        return {
+          provider: 'qq',
+          id: mid,
+          title: (info && string(info.name)) || string(item.name),
+          artists: singers.length ? singers : (fallbackSinger ? [fallbackSinger] : []),
+          album: info ? string(object(info.album).name) : '',
+          durationMs: info ? duration(info.interval, 1000) : undefined,
+          releaseDate: info ? catalogReleaseDate(info.time_public) : undefined,
+        };
+      });
     },
     async lyrics(id, signal) {
       try {
