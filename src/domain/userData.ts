@@ -26,8 +26,10 @@ export interface UserData {
   recommendations?: RecommendationProfile;
 }
 export interface UserDocument { revision: number; updatedAt: number; data: UserData | null }
+export interface PlaybackState { revision: number; updatedAt: number; queueUpdatedAt: number; queue: PlayerSnapshot | null; history: HistoryEntry[] }
 export interface UserBackup { format: 'tooku-user-data'; version: 1; owner: string; exportedAt: number; data: UserData }
 export const maxUserDataBytes = 12 * 1024 * 1024;
+export const maxPlaybackStateBytes = 2 * 1024 * 1024;
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const keys = (v: Record<string, unknown>, allowed: string[]) => Object.keys(v).every((k) => allowed.includes(k));
 const text = (v: unknown): v is string => typeof v === 'string' && v.length <= 2048;
@@ -47,6 +49,51 @@ function validTrack(v: unknown): v is Track {
     && ['albumId', 'artistId', 'coverArt'].every((k) => optionalId(v[k]))
     && ['duration', 'track', 'discNumber', 'bitRate'].every((k) => v[k] === undefined || finite(v[k], 0, 1e9))
     && (v.artists === undefined || Array.isArray(v.artists) && v.artists.length <= 100 && v.artists.every((a) => record(a) && keys(a, ['id', 'name']) && optionalId(a.id) && text(a.name)));
+}
+export function isPlayerSnapshot(q: unknown): q is PlayerSnapshot {
+  if (!record(q) || !keys(q, ['version', 'entries', 'currentId', 'position', 'repeat', 'volume', 'shuffle', 'originalOrder', 'updatedAt']) || q.version !== 1
+    || !Array.isArray(q.entries) || q.entries.length > 5000 || !q.entries.every((e) => record(e) && keys(e, ['entryId', 'track', 'source', 'sourceIndex']) && id(e.entryId) && validTrack(e.track) && (e.source === undefined || isPlaybackSource(e.source)) && (e.sourceIndex === undefined || isPlaybackSource(e.source) && isSourceIndex(e.sourceIndex)))
+    || new Set(q.entries.map((e) => e.entryId)).size !== q.entries.length || q.currentId !== null && !q.entries.some((e) => e.entryId === q.currentId)
+    || !finite(q.position, 0, 1e9) || !finite(q.volume, 0, 1) || !['off', 'all', 'one'].includes(String(q.repeat))
+    || q.updatedAt !== undefined && !finite(q.updatedAt, 0, 1e16)) return false;
+  const entryIds = new Set(q.entries.map((e) => e.entryId));
+  return !(q.shuffle !== undefined && typeof q.shuffle !== 'boolean'
+    || q.originalOrder !== undefined && (!Array.isArray(q.originalOrder) || q.originalOrder.length !== entryIds.size || new Set(q.originalOrder).size !== entryIds.size || !q.originalOrder.every((entryId) => entryIds.has(entryId))));
+}
+export function isHistoryList(v: unknown): v is HistoryEntry[] {
+  return Array.isArray(v) && v.length <= 200 && v.every((h) => record(h) && keys(h, ['occurrenceId', 'track', 'listenedAt', 'submitted']) && id(h.occurrenceId) && validTrack(h.track) && finite(h.listenedAt, 0, 1e16) && typeof h.submitted === 'boolean');
+}
+export function isPlaybackState(v: unknown): v is PlaybackState {
+  return record(v) && keys(v, ['revision', 'updatedAt', 'queueUpdatedAt', 'queue', 'history'])
+    && Number.isSafeInteger(v.revision) && typeof v.revision === 'number' && v.revision >= 0
+    && finite(v.updatedAt, 0, 1e16) && finite(v.queueUpdatedAt, 0, 1e16)
+    && (v.queue === null || isPlayerSnapshot(v.queue)) && isHistoryList(v.history);
+}
+export function mergeHistory(primary: HistoryEntry[], secondary: HistoryEntry[]): HistoryEntry[] {
+  const byId = new Map<string, HistoryEntry>();
+  for (const list of [primary, secondary]) {
+    for (const item of list) {
+      const existing = byId.get(item.occurrenceId);
+      if (!existing) byId.set(item.occurrenceId, item);
+      else {
+        const preferred = item.submitted && !existing.submitted ? item : existing;
+        byId.set(item.occurrenceId, { ...preferred, listenedAt: Math.max(existing.listenedAt, item.listenedAt), submitted: existing.submitted || item.submitted });
+      }
+    }
+  }
+  return [...byId.values()].sort((a, b) => b.listenedAt - a.listenedAt || a.occurrenceId.localeCompare(b.occurrenceId)).slice(0, 200);
+}
+function normalizedQueueForCompare(q: PlayerSnapshot | null) {
+  if (!q) return null;
+  const { entries, currentId, position, repeat, shuffle, originalOrder } = q;
+  return { entries, currentId, position, repeat, ...(shuffle ? { shuffle, originalOrder } : {}) };
+}
+export function samePlaybackQueue(a: PlayerSnapshot | null, b: PlayerSnapshot | null) {
+  return JSON.stringify(normalizedQueueForCompare(a)) === JSON.stringify(normalizedQueueForCompare(b));
+}
+export function configOf(data: UserData) {
+  const { version, preferences, profile, organization, lyrics, recommendations } = data;
+  return { version, preferences, profile, organization, ...(lyrics !== undefined ? { lyrics } : {}), ...(recommendations !== undefined ? { recommendations } : {}) };
 }
 export function isUserData(v: unknown): v is UserData {
   if (!record(v) || !keys(v, ['version', 'preferences', 'profile', 'organization', 'queue', 'history', 'lyrics', 'recommendations']) || v.version !== 1 || v.lyrics !== undefined && !isLyricsSettings(v.lyrics) || v.recommendations !== undefined && !isRecommendationProfile(v.recommendations)) return false;
@@ -80,16 +127,8 @@ export function isUserData(v: unknown): v is UserData {
   for (const p of Object.values(o.placements)) {
     if (!record(p) || p.folderId !== null && (!text(p.folderId) || byId.get(p.folderId)?.libraryId !== p.libraryId)) return false;
   }
-  if (q !== null) {
-    if (!record(q) || !keys(q, ['version', 'entries', 'currentId', 'position', 'repeat', 'volume', 'shuffle', 'originalOrder']) || q.version !== 1
-      || !Array.isArray(q.entries) || q.entries.length > 5000 || !q.entries.every((e) => record(e) && keys(e, ['entryId', 'track', 'source', 'sourceIndex']) && id(e.entryId) && validTrack(e.track) && (e.source === undefined || isPlaybackSource(e.source)) && (e.sourceIndex === undefined || isPlaybackSource(e.source) && isSourceIndex(e.sourceIndex)))
-      || new Set(q.entries.map((e) => e.entryId)).size !== q.entries.length || q.currentId !== null && !q.entries.some((e) => e.entryId === q.currentId)
-      || !finite(q.position, 0, 1e9) || !finite(q.volume, 0, 1) || !['off', 'all', 'one'].includes(String(q.repeat))) return false;
-    const entryIds = new Set(q.entries.map((e) => e.entryId));
-    if (q.shuffle !== undefined && typeof q.shuffle !== 'boolean'
-      || q.originalOrder !== undefined && (!Array.isArray(q.originalOrder) || q.originalOrder.length !== entryIds.size || new Set(q.originalOrder).size !== entryIds.size || !q.originalOrder.every((entryId) => entryIds.has(entryId)))) return false;
-  }
-  return Array.isArray(v.history) && v.history.length <= 200 && v.history.every((h) => record(h) && keys(h, ['occurrenceId', 'track', 'listenedAt', 'submitted']) && id(h.occurrenceId) && validTrack(h.track) && finite(h.listenedAt, 0, 1e16) && typeof h.submitted === 'boolean');
+  if (q !== null && !isPlayerSnapshot(q)) return false;
+  return isHistoryList(v.history);
 }
 export function isBackup(v: unknown): v is UserBackup {
   return record(v) && keys(v, ['format', 'version', 'owner', 'exportedAt', 'data']) && v.format === 'tooku-user-data' && v.version === 1 && text(v.owner) && finite(v.exportedAt, 0, 1e16) && isUserData(v.data);

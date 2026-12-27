@@ -2,11 +2,13 @@ import { create } from 'zustand';
 import { ApiError, type MusicApi } from '../../api/client';
 import type { HistoryEntry, PlaybackSource, PlayerSnapshot, QueueEntry, Track } from '../../domain/models';
 import { entriesFor, moveEntry, nextEntry, samePlaybackSource, shouldScrobble, shuffled } from '../../domain/queue';
-import { isPlaybackSource, isSourceIndex } from '../../domain/userData';
+import { isPlaybackSource, isSourceIndex, mergeHistory, samePlaybackQueue } from '../../domain/userData';
 import { readProfile, saveProfile } from '../../storage/local';
+import { registerPlaybackBridge } from '../../storage/playbackBridge';
 import { useSession } from '../../state/session';
 import { createId } from '../../domain/ids';
 import { usePreferences } from '../../state/preferences';
+import { useDisplayPreferences } from '../../state/display';
 import { AudioFade } from './audioFade';
 
 type Status = 'idle' | 'loading' | 'playing' | 'paused' | 'buffering' | 'blocked' | 'error';
@@ -114,6 +116,7 @@ class PlayerEngine {
       this.#cancelRecovery();
       update({ status: 'playing', error: '' }); this.#media();
       if (this.#fade && this.#fade.gain < 1 && !this.#endingFade) void this.#fade.ramp(1, this.#fadeDuration());
+      this.#lastSave = Date.now(); this.persist();
       this.#stateReport(true);
       if (!this.#announced) { this.#announced = true; this.#report(false); }
     });
@@ -150,6 +153,7 @@ class PlayerEngine {
       if (this.#fade && Math.abs(audio.volume - this.#fade.expectedVolume) < .001) return;
       this.#fade?.cancel(); if (this.#fade) this.#fade.gain = 1;
       update({ volume: audio.volume });
+      if (this.#api) useDisplayPreferences.getState().setVolume(audio.volume);
     });
     update({ volumeSupported: this.#fade.apply() });
     if (!this.#mediaEnabled && 'mediaSession' in navigator) {
@@ -174,15 +178,56 @@ class PlayerEngine {
     const generation = this.#generation;
     const [saved, history] = await Promise.all([readProfile<PlayerSnapshot>(api.identity, 'queue'), readProfile<HistoryEntry[]>(api.identity, 'history')]);
     if (this.#api !== api || generation !== this.#generation) return;
+    const deviceVolume = useDisplayPreferences.getState().volume;
+    const initialVolume = deviceVolume ?? (Number.isFinite(saved?.volume) ? Math.min(1, Math.max(0, saved!.volume)) : 0.7);
     if (saved?.version === 1 && Array.isArray(saved.entries) && saved.entries.every((e) => typeof e.entryId === 'string' && typeof e.track?.id === 'string')) {
-      const entries = saved.entries.slice(0, 5000).map((e) => ({ entryId: e.entryId, track: e.track, ...(isPlaybackSource(e.source) ? { source: e.source, ...(isSourceIndex(e.sourceIndex) ? { sourceIndex: e.sourceIndex } : {}) } : {}) })); const currentId = entries.some((e) => e.entryId === saved.currentId) ? saved.currentId : entries[0]?.entryId ?? null;
+      const entries = this.#normalizeEntries(saved); const currentId = entries.some((e) => e.entryId === saved.currentId) ? saved.currentId : entries[0]?.entryId ?? null;
       this.#originalOrder = this.#restoreOrder(entries, saved.originalOrder);
       const position = Number.isFinite(saved.position) ? Math.max(0, saved.position) : 0;
-      update({ entries, currentId, shuffle: saved.shuffle === true, position, duration: entries.find((e) => e.entryId === currentId)?.track.duration ?? 0, status: currentId ? 'paused' : 'idle', volume: Number.isFinite(saved.volume) ? Math.min(1, Math.max(0, saved.volume)) : 0.7, repeat: ['off', 'all', 'one'].includes(saved.repeat) ? saved.repeat : 'off' });
+      update({ entries, currentId, shuffle: saved.shuffle === true, position, duration: entries.find((e) => e.entryId === currentId)?.track.duration ?? 0, status: currentId ? 'paused' : 'idle', volume: initialVolume, repeat: ['off', 'all', 'one'].includes(saved.repeat) ? saved.repeat : 'off' });
       this.#resume = position;
+      this.#fade?.reset();
+    } else if (deviceVolume !== undefined) {
+      update({ volume: initialVolume });
       this.#fade?.reset();
     }
     if (Array.isArray(history)) update({ history: history.filter((h) => typeof h.track?.id === 'string' && Number.isFinite(h.listenedAt)).slice(0, 200) });
+  }
+  #normalizeEntries(saved: PlayerSnapshot): QueueEntry[] {
+    return saved.entries.slice(0, 5000).map((e) => ({ entryId: e.entryId, track: e.track, ...(isPlaybackSource(e.source) ? { source: e.source, ...(isSourceIndex(e.sourceIndex) ? { sourceIndex: e.sourceIndex } : {}) } : {}) }));
+  }
+  isActiveFor(identity: string) {
+    return this.#api?.identity === identity && (this.#intent || ['playing', 'loading', 'buffering'].includes(usePlayer.getState().status));
+  }
+  persistFor(identity: string) {
+    if (this.isActiveFor(identity)) { this.#lastSave = Date.now(); this.persist(); }
+  }
+  syncRemoteHistory(identity: string, remoteHistory: HistoryEntry[]) {
+    if (this.#api?.identity !== identity) return;
+    const current = usePlayer.getState().history;
+    const merged = mergeHistory(current, remoteHistory);
+    if (JSON.stringify(merged) !== JSON.stringify(current)) update({ history: merged });
+  }
+  syncRemoteQueue(identity: string, saved: PlayerSnapshot): boolean {
+    if (this.#api?.identity !== identity || this.isActiveFor(identity)) return false;
+    if (saved.version !== 1 || !Array.isArray(saved.entries) || !saved.entries.every((e) => typeof e.entryId === 'string' && typeof e.track?.id === 'string')) return false;
+    const s = usePlayer.getState();
+    const currentSnapshot: PlayerSnapshot = { version: 1, ...this.#snapshot(), repeat: s.repeat, volume: s.volume };
+    if (samePlaybackQueue(currentSnapshot, saved)) return false;
+    const entries = this.#normalizeEntries(saved);
+    const currentId = entries.some((e) => e.entryId === saved.currentId) ? saved.currentId : entries[0]?.entryId ?? null;
+    const position = Number.isFinite(saved.position) ? Math.max(0, saved.position) : 0;
+    const repeat = ['off', 'all', 'one'].includes(saved.repeat) ? saved.repeat : 'off';
+    const shuffle = saved.shuffle === true;
+    this.#cancelRecovery(); this.#fade?.cancel();
+    this.#generation++; this.#intent = false; this.#source = ''; this.#sourceExpires = 0; this.#endingFade = false;
+    this.#audio?.pause(); this.#audio?.removeAttribute('src'); this.#audio?.load();
+    this.#back = []; this.#insertCursor = null; this.#occurrenceEntryId = null; this.#retryAttempts = 0;
+    this.#originalOrder = this.#restoreOrder(entries, saved.originalOrder);
+    this.#resume = position; this.#previousTime = position;
+    update({ entries, currentId, shuffle, position, duration: entries.find((e) => e.entryId === currentId)?.track.duration ?? 0, status: currentId ? 'paused' : 'idle', repeat, error: '', undo: null });
+    this.#fade?.reset(); this.#media();
+    return true;
   }
   logout() {
     this.#cancelRecovery(); this.#fade?.cancel();
@@ -350,7 +395,14 @@ class PlayerEngine {
     }
     return nearest;
   }
-  volume(value: number) { if (this.#audio && Number.isFinite(value)) { update({ volume: Math.max(0, Math.min(1, value)) }); this.#fade?.apply(); this.persist(); } }
+  volume(value: number) {
+    if (this.#audio && Number.isFinite(value)) {
+      const next = Math.max(0, Math.min(1, value));
+      update({ volume: next });
+      useDisplayPreferences.getState().setVolume(next);
+      this.#fade?.apply();
+    }
+  }
   repeat() { const modes = ['off', 'all', 'one'] as const; update({ repeat: modes[(modes.indexOf(usePlayer.getState().repeat) + 1) % 3] }); this.persist(); }
   shuffle() {
     const s = usePlayer.getState();
@@ -362,7 +414,7 @@ class PlayerEngine {
   persist() {
     if (!this.#api) return;
     const s = usePlayer.getState();
-    saveProfile(this.#api.identity, 'queue', { version: 1, ...this.#snapshot(), repeat: s.repeat, volume: s.volume }).then((ok) => { if (!ok) useSession.getState().notify('浏览器存储不可用，本次队列无法保存在此设备。'); });
+    saveProfile(this.#api.identity, 'queue', { version: 1, ...this.#snapshot(), repeat: s.repeat, volume: s.volume, updatedAt: Date.now() }).then((ok) => { if (!ok) useSession.getState().notify('浏览器存储不可用，本次队列无法保存在此设备。'); });
   }
   #report(submission: boolean) {
     const api = this.#api; const entry = currentEntry(); if (!api || !entry) return;
@@ -403,4 +455,10 @@ class PlayerEngine {
   }
 }
 export const player = new PlayerEngine();
+registerPlaybackBridge({
+  isActive: (identity) => player.isActiveFor(identity),
+  persistNow: (identity) => player.persistFor(identity),
+  applyHistory: (identity, history) => player.syncRemoteHistory(identity, history),
+  applyQueue: (identity, queue) => player.syncRemoteQueue(identity, queue),
+});
 if (import.meta.hot) import.meta.hot.dispose(() => { player.persist(); player.logout(); });

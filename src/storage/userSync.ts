@@ -1,7 +1,10 @@
 import { create } from 'zustand';
 import type { MusicApi } from '../api/client';
 import { UserDataError, type UserDataApi } from '../api/userData';
-import { isUserData, isUserDocument, type UserData, type UserDocument, type UserPreferences } from '../domain/userData';
+import {
+  configOf, isUserData, isUserDocument, mergeHistory, samePlaybackQueue,
+  type UserData, type UserDocument, type UserPreferences,
+} from '../domain/userData';
 import type { HistoryEntry, PlayerSnapshot } from '../domain/models';
 import { usePreferences } from '../state/preferences';
 import { emptyLibraryProfile, useLibrary } from '../state/library';
@@ -11,19 +14,29 @@ import { useRecommendationProfiles } from '../state/recommendations';
 import { defaultRecommendationSettings } from '../domain/recommendations';
 import { defaultLyricsSettings } from '../domain/lyrics/types';
 import { holdPlaybackSnapshots, onProfileSave, readProfile, writeLocalData } from './local';
+import { applySyncedHistory, applySyncedQueue, isPlaybackActive, persistPlaybackNow } from './playbackBridge';
 
 type SyncStatus = 'local' | 'review' | 'ready' | 'saving' | 'conflict' | 'offline';
 interface SyncState { status: SyncStatus; message: string; remote: UserDocument | null; identity: string; }
 export const useUserSync = create<SyncState>(() => ({ status: 'local', message: '仅保存在此设备', remote: null, identity: '' }));
-interface Cache { version: 1; owner: string; base: UserDocument; local: UserData; accepted: boolean; requiresReview?: boolean }
+interface Cache {
+  version: 1; owner: string; base: UserDocument; local: UserData; accepted: boolean; requiresReview?: boolean;
+  queueDirty?: boolean; queueEditedAt?: number; historyDirty?: boolean;
+}
 interface Connection {
   api: MusicApi; client: UserDataApi | null; base: UserDocument; queue: PlayerSnapshot | null; history: HistoryEntry[];
-  timer?: ReturnType<typeof setTimeout>; stops: (() => void)[]; applying: boolean; busy: boolean; device: UserPreferences; accepted: boolean; owner: string; requiresReview: boolean;
-  pending?: Promise<void>;
+  timer?: ReturnType<typeof setTimeout>; playbackTimer?: ReturnType<typeof setTimeout>;
+  stops: (() => void)[]; applying: boolean; busy: boolean; playbackBusy: boolean;
+  device: UserPreferences; accepted: boolean; owner: string; requiresReview: boolean;
+  pending?: Promise<void>; playbackPending?: Promise<void>;
+  queueDirty: boolean; queueEditedAt: number; historyDirty: boolean;
+  playbackHeld: boolean; playbackDegraded: boolean; lastPullAt: number;
 }
 let current: Connection | null = null;
 const update = (patch: Partial<SyncState>) => useUserSync.setState(patch);
 export const sameData = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const pullCooldownMs = 3000;
+
 function preferences(source: UserPreferences = usePreferences.getState()): UserPreferences {
   const { theme, accent, sidePanel, panelWidth, trackColumns, panelSections, lyricSize, lyricDelay, reducedMotion, shortcuts, fadeDurationMs } = source;
   return { theme, accent, sidePanel, panelWidth, trackColumns, panelSections, lyricSize, lyricDelay, reducedMotion, shortcuts, ...(fadeDurationMs ? { fadeDurationMs } : {}) };
@@ -47,28 +60,60 @@ function capture(c: Connection): UserData {
     ...(useRecommendationProfiles.getState().profiles[c.api.identity] ? { recommendations: useRecommendationProfiles.getState().profiles[c.api.identity] } : {}) };
 }
 async function cache(c: Connection) {
-  const saved = await writeLocalData(c.api.identity, 'sync', { version: 1, owner: c.client?.owner || c.owner, base: c.base, local: capture(c), accepted: c.accepted, requiresReview: c.requiresReview } satisfies Cache);
+  const saved = await writeLocalData(c.api.identity, 'sync', {
+    version: 1, owner: c.client?.owner || c.owner, base: c.base, local: capture(c), accepted: c.accepted, requiresReview: c.requiresReview,
+    ...(c.queueDirty ? { queueDirty: true, queueEditedAt: c.queueEditedAt } : {}),
+    ...(c.historyDirty ? { historyDirty: true } : {}),
+  } satisfies Cache);
   if (!saved && current === c) update({ message: '本地同步缓存无法保存，请导出备份；浏览器原有数据仍保留。' });
+}
+function applyConfigStores(c: Connection, data: UserData) {
+  usePreferences.getState().update({ ...data.preferences, fadeDurationMs: data.preferences.fadeDurationMs ?? 0 });
+  useProfiles.setState((s) => { const avatars = { ...s.avatars }; if (data.profile.avatar) avatars[c.api.identity] = data.profile.avatar; else delete avatars[c.api.identity]; return { avatars, playlistCovers: { ...s.playlistCovers, [c.api.identity]: data.profile.playlistCovers }, artistCovers: { ...s.artistCovers, [c.api.identity]: data.profile.artistCovers ?? {} } }; });
+  useLibrary.getState().change(c.api.identity, () => data.organization);
+  useLyricsProfiles.getState().apply(c.api.identity, data.lyrics);
+  useRecommendationProfiles.getState().apply(c.api.identity, data.recommendations);
+}
+async function applyConfig(c: Connection, data: UserData) {
+  if (current !== c) return;
+  c.applying = true;
+  try { applyConfigStores(c, data); } finally { c.applying = false; }
 }
 async function apply(c: Connection, data: UserData, preservePlayback = false) {
   if (current !== c) return;
   c.applying = true;
-  if (preservePlayback && (!sameData(data.queue, c.queue) || !sameData(data.history, c.history))) holdPlaybackSnapshots(c.api.identity, true);
+  if (preservePlayback && (!sameData(data.queue, c.queue) || !sameData(data.history, c.history))) {
+    c.playbackHeld = true;
+    holdPlaybackSnapshots(c.api.identity, true);
+  }
   try {
-    usePreferences.getState().update({ ...data.preferences, fadeDurationMs: data.preferences.fadeDurationMs ?? 0 });
-    useProfiles.setState((s) => { const avatars = { ...s.avatars }; if (data.profile.avatar) avatars[c.api.identity] = data.profile.avatar; else delete avatars[c.api.identity]; return { avatars, playlistCovers: { ...s.playlistCovers, [c.api.identity]: data.profile.playlistCovers }, artistCovers: { ...s.artistCovers, [c.api.identity]: data.profile.artistCovers ?? {} } }; });
-    useLibrary.getState().change(c.api.identity, () => data.organization);
-    useLyricsProfiles.getState().apply(c.api.identity, data.lyrics);
-    useRecommendationProfiles.getState().apply(c.api.identity, data.recommendations);
+    applyConfigStores(c, data);
     c.queue = data.queue; c.history = data.history;
+    c.queueDirty = false; c.historyDirty = false;
     const saved = await Promise.all([writeLocalData(c.api.identity, 'queue', data.queue), writeLocalData(c.api.identity, 'history', data.history)]);
     if (saved.some((ok) => !ok)) throw new Error('浏览器缓存无法保存恢复结果，服务器数据仍保留，请恢复存储权限后重新读取。');
   } finally { c.applying = false; }
+}
+function updateBasePlayback(c: Connection) {
+  if (!c.base.data) return;
+  c.base = { ...c.base, data: { ...c.base.data, queue: c.queue, history: c.history } };
+  if (useUserSync.getState().remote?.revision === c.base.revision) update({ remote: c.base });
 }
 function changed(c: Connection) {
   if (current !== c || c.applying) return;
   void cache(c); clearTimeout(c.timer);
   if (useUserSync.getState().status === 'ready' || useUserSync.getState().status === 'saving') c.timer = setTimeout(() => { void flush(c); }, 800);
+}
+function playbackChanged(c: Connection) {
+  if (current !== c || c.applying || c.playbackHeld) return;
+  void cache(c);
+  if (!['ready', 'saving'].includes(useUserSync.getState().status)) return;
+  if (c.base.revision === 0) {
+    changed(c);
+    return;
+  }
+  clearTimeout(c.playbackTimer);
+  c.playbackTimer = setTimeout(() => { void flushPlayback(c); }, 800);
 }
 function flush(c: Connection): Promise<void> {
   if (c.pending) return c.pending;
@@ -78,15 +123,29 @@ function flush(c: Connection): Promise<void> {
 }
 async function performFlush(c: Connection) {
   if (current !== c || !c.client || c.busy || !['ready', 'saving'].includes(useUserSync.getState().status)) return;
-  const data = capture(c); if (sameData(data, c.base.data)) return;
-  // An unused second browser must not seed the account with defaults ahead of its original browser.
-  if (!c.base.data && !hasAccountData(data, c.device)) return;
+  const data = capture(c);
+  const initialSeed = c.base.revision === 0 || !c.base.data;
+  if (initialSeed) {
+    // An unused second browser must not seed the account with defaults ahead of its original browser.
+    if (!hasAccountData(data, c.device)) return;
+  } else if (sameData(configOf(data), configOf(c.base.data!))) {
+    return;
+  }
   if (!isUserData(data)) { c.accepted = false; update({ status: 'offline', message: '本地数据未通过格式或容量检查，请导出备份后检查。' }); await cache(c); return; }
+  const sentQueue = c.queue; const sentHistory = c.history;
   c.busy = true; update({ status: 'saving', message: '正在保存…' });
   try {
-    const doc = await c.client.write(c.base.revision, data);
+    const doc = await c.client.write(c.base.revision, data, !initialSeed);
     if (current !== c) return;
-    c.base = doc; update({ status: 'ready', remote: doc, message: '已保存到服务器' }); await cache(c);
+    c.base = doc;
+    if (initialSeed) {
+      if (c.queue === sentQueue) c.queueDirty = false;
+      if (sameData(c.history, sentHistory)) c.historyDirty = false;
+    } else if (doc.data && !c.playbackHeld) {
+      await reconcileRemotePlayback(c, doc.data.queue, doc.data.history, false);
+    }
+    update({ status: 'ready', remote: c.base, message: c.playbackDegraded ? '播放记录等待联网同步，本地已保留' : '已保存到服务器' });
+    await cache(c);
   } catch (error) {
     if (current !== c) return;
     update({ status: error instanceof UserDataError && error.status === 409 ? 'conflict' : 'offline', message: error instanceof Error ? error.message : '同步未完成，本地数据已保留。' });
@@ -94,26 +153,201 @@ async function performFlush(c: Connection) {
     await cache(c);
   } finally {
     c.busy = false;
-    if (current === c && useUserSync.getState().status === 'ready' && !sameData(capture(c), c.base.data)) changed(c);
+    if (current === c && useUserSync.getState().status === 'ready') {
+      const latest = capture(c);
+      if (c.base.data ? !sameData(configOf(latest), configOf(c.base.data)) : hasAccountData(latest, c.device)) changed(c);
+    }
   }
+}
+function flushPlayback(c: Connection, options?: { keepalive?: boolean }): Promise<void> {
+  if (!options?.keepalive && c.playbackPending) return c.playbackPending;
+  const task = performFlushPlayback(c, options); c.playbackPending = task;
+  void task.finally(() => { if (c.playbackPending === task) c.playbackPending = undefined; });
+  return task;
+}
+async function performFlushPlayback(c: Connection, options?: { keepalive?: boolean }) {
+  if (current !== c || !c.client || (!options?.keepalive && c.playbackBusy) || c.playbackHeld || !['ready', 'saving'].includes(useUserSync.getState().status)) return;
+  if (!c.queueDirty && !c.historyDirty) return;
+  if (c.base.revision === 0 || !c.base.data) { await flush(c); return; }
+  const sendingQueue = c.queueDirty ? c.queue : undefined;
+  const sendingQueueAgeMs = c.queueDirty ? Math.max(0, Date.now() - c.queueEditedAt) : undefined;
+  const sendingHistory = c.historyDirty ? c.history : undefined;
+  c.playbackBusy = true;
+  try {
+    const state = await c.client.syncPlayback({
+      ...(sendingQueue !== undefined ? { queue: sendingQueue, queueAgeMs: sendingQueueAgeMs } : {}),
+      ...(sendingHistory !== undefined ? { history: sendingHistory } : {}),
+    }, options);
+    if (current !== c || c.playbackHeld) return;
+    c.playbackDegraded = false;
+    if (sendingQueue !== undefined && c.queue === sendingQueue) c.queueDirty = false;
+    if (sendingHistory !== undefined && sameData(c.history, sendingHistory)) c.historyDirty = false;
+    await reconcileRemotePlayback(c, state.queue, state.history, true);
+    updateBasePlayback(c);
+    if (useUserSync.getState().status === 'ready') update({ message: '已保存到服务器' });
+    await cache(c);
+  } catch (error) {
+    if (current !== c) return;
+    c.playbackDegraded = true;
+    if (useUserSync.getState().status === 'ready') {
+      update({ message: error instanceof UserDataError && error.status === 401 ? '同步会话已失效，请重新连接。' : '播放记录等待联网同步，本地已保留' });
+    }
+    await cache(c);
+  } finally {
+    c.playbackBusy = false;
+    if (current === c && !c.playbackHeld && !c.playbackDegraded && (c.queueDirty || c.historyDirty) && ['ready', 'saving'].includes(useUserSync.getState().status)) {
+      playbackChanged(c);
+    }
+  }
+}
+async function reconcileRemotePlayback(c: Connection, remoteQueue: PlayerSnapshot | null, remoteHistory: HistoryEntry[], updateLivePlayer: boolean) {
+  if (current !== c || c.playbackHeld) return;
+  const mergedHistory = mergeHistory(remoteHistory, c.history);
+  if (!sameData(mergedHistory, c.history)) {
+    c.history = mergedHistory;
+    await writeLocalData(c.api.identity, 'history', mergedHistory);
+    if (current !== c || c.playbackHeld) return;
+    if (updateLivePlayer) applySyncedHistory(c.api.identity, mergedHistory);
+  }
+  c.historyDirty = !sameData(mergedHistory, remoteHistory);
+
+  if (!c.queueDirty && remoteQueue !== null) {
+    if (!samePlaybackQueue(remoteQueue, c.queue)) {
+      if (!updateLivePlayer || !isPlaybackActive(c.api.identity)) {
+        if (updateLivePlayer) applySyncedQueue(c.api.identity, remoteQueue);
+        c.queue = remoteQueue;
+        await writeLocalData(c.api.identity, 'queue', remoteQueue);
+      }
+    } else if (remoteQueue.updatedAt && remoteQueue.updatedAt !== c.queue?.updatedAt) {
+      c.queue = remoteQueue;
+    }
+  }
+}
+async function pullPlayback(c: Connection, force = false) {
+  if (current !== c || !c.client || c.busy || c.playbackBusy || c.playbackHeld || c.base.revision === 0 || useUserSync.getState().status !== 'ready') return;
+  if (!force && !c.playbackDegraded && Date.now() - c.lastPullAt < pullCooldownMs) return;
+  c.lastPullAt = Date.now();
+  if (c.queueDirty || c.historyDirty) {
+    clearTimeout(c.playbackTimer);
+    await flushPlayback(c);
+    return;
+  }
+  c.playbackBusy = true;
+  try {
+    const state = await c.client.readPlayback();
+    if (current !== c || c.playbackHeld) return;
+    c.playbackDegraded = false;
+    await reconcileRemotePlayback(c, state.queue, state.history, true);
+    updateBasePlayback(c);
+    if (useUserSync.getState().status === 'ready') update({ message: '已保存到服务器' });
+    await cache(c);
+  } catch {
+    if (current === c) c.playbackDegraded = true;
+  } finally {
+    c.playbackBusy = false;
+  }
+}
+function flushOnBackground(c: Connection) {
+  if (current !== c || !c.client || c.playbackHeld) return;
+  // Only capture fresh live playback progress when actively playing; never re-stamp an idle/paused tab on close.
+  persistPlaybackNow(c.api.identity);
+  if (c.queueDirty || c.historyDirty) {
+    clearTimeout(c.playbackTimer);
+    void flushPlayback(c, { keepalive: true });
+  }
+}
+export async function syncPlaybackNow(force = false) {
+  const c = current; if (!c) return;
+  await pullPlayback(c, force);
 }
 export async function prepareUserDataLogout() {
   const c = current; if (!c) return;
-  clearTimeout(c.timer);
+  clearTimeout(c.timer); clearTimeout(c.playbackTimer);
   if (c.busy && !c.pending) throw new Error('正在恢复数据，请稍后退出。');
   if (c.pending) await c.pending;
-  await flush(c); await cache(c);
+  if (c.playbackPending) await c.playbackPending;
+  await flush(c);
+  await flushPlayback(c);
+  await cache(c);
 }
 function subscribe(c: Connection) {
   c.stops.push(useRecommendationProfiles.subscribe((s, previous) => { if (s.profiles[c.api.identity] !== previous.profiles[c.api.identity]) changed(c); }));
   c.stops.push(useLyricsProfiles.subscribe((s, previous) => { if (s.profiles[c.api.identity] !== previous.profiles[c.api.identity]) changed(c); }), usePreferences.subscribe(() => changed(c)), useProfiles.subscribe((s, prev) => { if (s.avatars[c.api.identity] !== prev.avatars[c.api.identity] || s.playlistCovers[c.api.identity] !== prev.playlistCovers[c.api.identity] || s.artistCovers?.[c.api.identity] !== prev.artistCovers?.[c.api.identity]) changed(c); }),
     useLibrary.subscribe((s, prev) => { if (s.profiles[c.api.identity] !== prev.profiles[c.api.identity]) changed(c); }),
     onProfileSave((identity, kind, data) => {
-      if (identity !== c.api.identity) return;
-      if (kind === 'queue' && !Array.isArray(data)) c.queue = data;
-      if (kind === 'history' && Array.isArray(data)) c.history = data;
-      changed(c);
+      if (identity !== c.api.identity || c.playbackHeld) return;
+      if (kind === 'queue' && !Array.isArray(data)) {
+        if (samePlaybackQueue(c.queue, data)) return;
+        c.queue = data;
+        c.queueDirty = true;
+        c.queueEditedAt = Date.now();
+        playbackChanged(c);
+      }
+      if (kind === 'history' && Array.isArray(data)) {
+        const merged = mergeHistory(data, c.history);
+        if (sameData(c.history, merged)) return;
+        c.history = merged;
+        c.historyDirty = true;
+        playbackChanged(c);
+      }
     }));
+  if (typeof document !== 'undefined') {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushOnBackground(c);
+      else if (document.visibilityState === 'visible') void pullPlayback(c);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    c.stops.push(() => document.removeEventListener('visibilitychange', onVisibility));
+  }
+  if (typeof window !== 'undefined') {
+    const onPageHide = () => flushOnBackground(c);
+    const onFocus = () => { void pullPlayback(c); };
+    const onOnline = () => { void pullPlayback(c, true); };
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
+    c.stops.push(() => {
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
+    });
+  }
+}
+async function mergePlaybackOnConnect(c: Connection, remoteDoc: UserDocument, savedBase: UserData | null) {
+  if (!remoteDoc.data) return;
+  const remoteData = remoteDoc.data;
+  const mergedHistory = mergeHistory(remoteData.history, c.history);
+  if (!sameData(mergedHistory, c.history)) {
+    c.history = mergedHistory;
+    await writeLocalData(c.api.identity, 'history', mergedHistory);
+    if (current !== c) return;
+  }
+  c.historyDirty = !sameData(mergedHistory, remoteData.history);
+
+  const localQueueMatchesBase = Boolean(savedBase && samePlaybackQueue(c.queue, savedBase.queue));
+  if (samePlaybackQueue(c.queue, remoteData.queue)) {
+    c.queue = remoteData.queue;
+    c.queueDirty = false;
+  } else if (!c.queue || (!c.queueDirty && localQueueMatchesBase)) {
+    c.queue = remoteData.queue;
+    c.queueDirty = false;
+    await writeLocalData(c.api.identity, 'queue', c.queue);
+  } else if (!remoteData.queue) {
+    c.queueDirty = true;
+    c.queueEditedAt = c.queue.updatedAt ?? (c.queueEditedAt || Date.now());
+  } else {
+    const localTime = c.queue.updatedAt ?? c.queueEditedAt ?? 0;
+    const remoteTime = remoteData.queue.updatedAt ?? remoteDoc.updatedAt ?? 0;
+    if (localTime > remoteTime) {
+      c.queueDirty = true;
+      c.queueEditedAt = localTime;
+    } else {
+      c.queue = remoteData.queue;
+      c.queueDirty = false;
+      await writeLocalData(c.api.identity, 'queue', c.queue);
+    }
+  }
+  updateBasePlayback(c);
 }
 export async function connectUserSync(api: MusicApi) {
   disconnectUserSync();
@@ -121,14 +355,23 @@ export async function connectUserSync(api: MusicApi) {
   const stored = await readProfile<UserPreferences>('device', 'preferences'); const device = stored ?? preferences();
   if (!stored) await writeLocalData('device', 'preferences', device);
   usePreferences.getState().update({ ...device, fadeDurationMs: device.fadeDurationMs ?? 0 });
-  const c: Connection = { api, client: null, base: { revision: 0, updatedAt: 0, data: null }, queue: null, history: [], stops: [], applying: false, busy: false, device, accepted: false, owner: '', requiresReview: false };
+  const c: Connection = {
+    api, client: null, base: { revision: 0, updatedAt: 0, data: null }, queue: null, history: [],
+    stops: [], applying: false, busy: false, playbackBusy: false, device, accepted: false, owner: '', requiresReview: false,
+    queueDirty: false, queueEditedAt: 0, historyDirty: false, playbackHeld: false, playbackDegraded: false, lastPullAt: 0,
+  };
   current = c; update({ status: 'local', message: '仅保存在此设备', remote: null, identity: api.identity });
   const [queue, history, saved] = await Promise.all([readProfile<PlayerSnapshot>(api.identity, 'queue'), readProfile<HistoryEntry[]>(api.identity, 'history'), readProfile<Cache>(api.identity, 'sync')]);
   if (current !== c) return;
   c.queue = queue ?? null; c.history = history ?? [];
   if (saved?.version === 1 && isUserData(saved.local)) {
     usePreferences.getState().update({ ...saved.local.preferences, fadeDurationMs: saved.local.preferences.fadeDurationMs ?? 0 });
-    if (isUserDocument(saved.base)) { c.base = saved.base; c.owner = saved.owner; c.accepted = saved.accepted; c.requiresReview = saved.requiresReview === true; }
+    if (isUserDocument(saved.base)) {
+      c.base = saved.base; c.owner = saved.owner; c.accepted = saved.accepted; c.requiresReview = saved.requiresReview === true;
+      c.queueDirty = saved.queueDirty === true;
+      c.queueEditedAt = typeof saved.queueEditedAt === 'number' && Number.isFinite(saved.queueEditedAt) ? saved.queueEditedAt : 0;
+      c.historyDirty = saved.historyDirty === true;
+    }
   }
   try {
     c.client = await api.userData(); if (current !== c) { c.client?.dispose(); return; }
@@ -138,12 +381,24 @@ export async function connectUserSync(api: MusicApi) {
     if (saved?.owner && saved.owner !== c.client.owner) c.requiresReview = true;
     const local = capture(c);
     const known = saved?.version === 1 && saved.accepted === true && saved.owner === c.client.owner && isUserData(saved.local) && isUserDocument(saved.base);
+    const localConfig = configOf(local);
+    const remoteConfig = remote.data ? configOf(remote.data) : null;
+    const savedBaseConfig = known && saved.base.data ? configOf(saved.base.data) : null;
     const localIsUnused = !hasAccountData(local, c.device)
       && (!known || !saved.base.data || !hasAccountData(saved.base.data, c.device));
-    if (remote.data && sameData(local, remote.data)) { c.requiresReview = false; update({ status: 'ready', remote, message: '已保存到服务器' }); }
-    else if (known && sameData(local, saved.base.data) && remote.data) { await apply(c, remote.data); if (current !== c) return; update({ status: 'ready', remote, message: '已读取服务器数据' }); }
-    else if (known && saved.base.revision === remote.revision) update({ status: 'ready', remote, message: '本地修改等待保存' });
-    else if (!c.requiresReview && (!remote.data || !hasAccountData(remote.data, preferences(usePreferences.getInitialState())))) {
+    if (remote.data && sameData(local, remote.data)) {
+      c.requiresReview = false; c.queueDirty = false; c.historyDirty = false;
+      update({ status: 'ready', remote, message: '已保存到服务器' });
+    } else if (remote.data && !c.requiresReview && (sameData(localConfig, remoteConfig) || (known && sameData(localConfig, savedBaseConfig)) || (known && saved.base.revision === remote.revision))) {
+      const configChangedLocally = !sameData(localConfig, remoteConfig) && (!known || !sameData(localConfig, savedBaseConfig));
+      if (!sameData(localConfig, remoteConfig) && !configChangedLocally) {
+        await applyConfig(c, remote.data);
+        if (current !== c) return;
+      }
+      await mergePlaybackOnConnect(c, remote, known ? saved.base.data : null);
+      if (current !== c) return;
+      update({ status: 'ready', remote: c.base, message: configChangedLocally || c.queueDirty || c.historyDirty ? '本地修改等待保存' : '已读取服务器数据' });
+    } else if (!c.requiresReview && (!remote.data || !hasAccountData(remote.data, preferences(usePreferences.getInitialState())))) {
       if (hasAccountData(local, c.device) && !await writeLocalData(api.identity, 'before-import', local)) throw new Error('无法保留迁移前副本，暂未上传。');
       if (current !== c) return;
       update({ status: 'ready', remote, message: '已连接服务器，自动保存用户数据' });
@@ -159,7 +414,10 @@ export async function connectUserSync(api: MusicApi) {
     if (current !== c) return;
     c.accepted = useUserSync.getState().status === 'ready';
     subscribe(c); await cache(c);
-    if (useUserSync.getState().status === 'ready') await flush(c);
+    if (useUserSync.getState().status === 'ready') {
+      await flush(c);
+      if (current === c && useUserSync.getState().status === 'ready' && (c.queueDirty || c.historyDirty)) await flushPlayback(c);
+    }
   } catch (error) {
     if (current !== c) return;
     update({ status: 'offline', message: error instanceof Error ? error.message : '同步不可用，本地数据仍保留。' }); subscribe(c);
@@ -167,7 +425,7 @@ export async function connectUserSync(api: MusicApi) {
 }
 export function disconnectUserSync() {
   const c = current; if (!c) return;
-  clearTimeout(c.timer); for (const stop of c.stops) stop();
+  clearTimeout(c.timer); clearTimeout(c.playbackTimer); for (const stop of c.stops) stop();
   // Capture unsent edits before restoring device preferences. Never discard the legacy storage.
   void cache(c); c.client?.dispose(); current = null;
   holdPlaybackSnapshots(c.api.identity, false);
@@ -204,7 +462,7 @@ export async function chooseUserData(source: 'local' | 'server', replacement?: U
   if (!remote) throw new Error('请先重新读取服务器数据。');
   const data = replacement ?? (source === 'server' ? remote.data : capture(c));
   if (!data || !isUserData(data)) throw new Error('数据格式无效，原数据未修改。');
-  clearTimeout(c.timer); c.busy = true;
+  clearTimeout(c.timer); clearTimeout(c.playbackTimer); c.busy = true;
   update({ status: 'saving', message: '正在应用所选版本…' });
   try {
     // Serialize explicit imports with autosaves, and retain the displaced local copy first.
@@ -220,12 +478,13 @@ export async function chooseUserData(source: 'local' | 'server', replacement?: U
       await apply(c, data, true);
     } else {
       // Commit first: a rejected or unknown restore must not replace the visible local stores.
-      const saved = await c.client.write(remote.revision, data); if (current !== c) return;
+      const saved = await c.client.write(remote.revision, data, false); if (current !== c) return;
       c.base = saved;
+      c.queueDirty = false; c.historyDirty = false;
       if (replacement) await apply(c, data, true);
     }
     if (current !== c) return;
-    c.accepted = true; c.requiresReview = false;
+    c.accepted = true; c.requiresReview = false; c.playbackDegraded = false;
     update({ status: 'ready', remote: c.base, message: '已使用所选数据；当前播放保持不变。' });
     await cache(c);
   } catch (error) {
@@ -237,7 +496,10 @@ export async function chooseUserData(source: 'local' | 'server', replacement?: U
     throw error;
   } finally {
     c.busy = false;
-    if (current === c && useUserSync.getState().status === 'ready' && !sameData(capture(c), c.base.data)) changed(c);
+    if (current === c && useUserSync.getState().status === 'ready') {
+      const latest = capture(c);
+      if (c.base.data ? !sameData(configOf(latest), configOf(c.base.data)) : hasAccountData(latest, c.device)) changed(c);
+    }
   }
 }
 export async function exportUserBackup(source: 'local' | 'server' | 'account' = 'local') {

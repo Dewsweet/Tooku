@@ -2,7 +2,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomBytes, createHash } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { UserStore, DataError } from './store.ts';
-import { isUserData, maxUserDataBytes } from '../src/domain/userData.ts';
+import type { HistoryEntry, PlayerSnapshot } from '../src/domain/models.ts';
+import { isHistoryList, isPlayerSnapshot, isUserData, maxPlaybackStateBytes, maxUserDataBytes } from '../src/domain/userData.ts';
 import { emptyRecommendationCredentials, type RecommendationCredentials } from '../src/domain/recommendations.ts';
 import { CredentialVault, sessionLifetime } from './vault.ts';
 import { requestAllowsSecureCookie, sameOriginRequest } from './security.ts';
@@ -271,7 +272,19 @@ export function createUserApi(options: { upstream?: string; filename?: string; s
         // Validation lives in the store, including JSON schema, limits and atomic compare-and-swap.
         if (typeof data.revision !== 'number') throw new DataError(400, '缺少版本。');
         if (!isUserData(data.data)) throw new DataError(400, '数据格式或版本无效。');
-        send(200, store.write(session.owner, data.revision, data.data)); return;
+        if (data.preservePlayback !== undefined && typeof data.preservePlayback !== 'boolean') throw new DataError(400, '参数无效。');
+        send(200, store.write(session.owner, data.revision, data.data, { preservePlayback: data.preservePlayback === true, now: now() })); return;
+      }
+      if (path === '/api/tooku/playback-state' && req.method === 'GET') { send(200, store.readPlayback(session.owner)); return; }
+      if (path === '/api/tooku/playback-state' && req.method === 'PUT') {
+        const data = await body(req, maxPlaybackStateBytes + 4096);
+        if (Object.keys(data).some((key) => !['queue', 'queueAgeMs', 'history'].includes(key))) throw new DataError(400, '播放同步参数无效。');
+        const queue = data.queue === undefined ? undefined : (data.queue === null ? null : (isPlayerSnapshot(data.queue) ? data.queue as PlayerSnapshot : undefined));
+        if (data.queue !== undefined && data.queue !== null && queue === undefined) throw new DataError(400, '播放队列格式无效。');
+        const history = data.history === undefined ? undefined : (isHistoryList(data.history) ? data.history as HistoryEntry[] : undefined);
+        if (data.history !== undefined && history === undefined) throw new DataError(400, '收听历史格式无效。');
+        if (data.queueAgeMs !== undefined && (typeof data.queueAgeMs !== 'number' || !Number.isFinite(data.queueAgeMs) || data.queueAgeMs < 0)) throw new DataError(400, '播放同步时间参数无效。');
+        send(200, store.syncPlayback(session.owner, { queue, queueAgeMs: data.queueAgeMs as number | undefined, history }, now())); return;
       }
       if (path === '/api/tooku/revisions' && req.method === 'GET') { send(200, store.previous(session.owner)); return; }
       if (path === '/api/tooku/backup' && req.method === 'GET') {

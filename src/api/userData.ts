@@ -1,4 +1,5 @@
-import { isBackup, isUserDocument, type UserData } from '../domain/userData';
+import { isBackup, isPlaybackState, isUserDocument, type PlaybackState, type UserData } from '../domain/userData';
+import type { HistoryEntry, PlayerSnapshot } from '../domain/models';
 import { emptyRecommendationCredentials, type RecommendationCredentials } from '../domain/recommendations';
 import { tookuServiceProtocol } from '../domain/serviceProtocol';
 import { navidromeConnectionMessage } from '../domain/navidromeConnection';
@@ -30,12 +31,16 @@ export class UserDataError extends Error {
 export class UserDataApi {
   #token = '';
   owner = '';
-  async request(path: string, method = 'GET', data?: unknown, useServerError = false): Promise<unknown> {
+  async request(path: string, method = 'GET', data?: unknown, useServerError = false, options: { keepalive?: boolean } = {}): Promise<unknown> {
     let response: Response;
+    const serialized = data === undefined ? undefined : JSON.stringify(data);
+    // Browsers reject keepalive fetches whose body exceeds 64 KiB; degrade cleanly for very large queues.
+    const keepalive = Boolean(options.keepalive && serialized !== undefined && new TextEncoder().encode(serialized).byteLength <= 60000);
     try {
       response = await fetch(`/api/tooku/${path}`, { method, credentials: 'same-origin', referrerPolicy: 'no-referrer',
+        ...(keepalive ? { keepalive: true } : {}),
         headers: { 'Content-Type': 'application/json', ...(this.owner ? { 'X-Tooku-Owner': this.owner } : {}), ...(this.#token ? { Authorization: `Bearer ${this.#token}` } : {}) },
-        body: data === undefined ? undefined : JSON.stringify(data), signal: AbortSignal.timeout(15000),
+        body: serialized, signal: AbortSignal.timeout(15000),
       });
     } catch { throw new UserDataError('服务器暂不可用，本地修改已保留。请重新读取同步状态。'); }
     if (!response.ok) {
@@ -82,10 +87,20 @@ export class UserDataApi {
     if (!isUserDocument(doc)) throw new UserDataError('服务器数据版本无效。');
     return doc;
   }
-  async write(revision: number, data: UserData) {
-    const doc = await this.request('data', 'PUT', { revision, data });
+  async write(revision: number, data: UserData, preservePlayback = false) {
+    const doc = await this.request('data', 'PUT', { revision, data, ...(preservePlayback ? { preservePlayback: true } : {}) });
     if (!isUserDocument(doc) || doc.revision !== revision + 1) throw new UserDataError('保存结果未知，请重新读取。');
     return doc;
+  }
+  async readPlayback(): Promise<PlaybackState> {
+    const state = await this.request('playback-state');
+    if (!isPlaybackState(state)) throw new UserDataError('播放同步状态无效。');
+    return state;
+  }
+  async syncPlayback(input: { queue?: PlayerSnapshot | null; queueAgeMs?: number; history?: HistoryEntry[] }, options?: { keepalive?: boolean }): Promise<PlaybackState> {
+    const state = await this.request('playback-state', 'PUT', input, false, options);
+    if (!isPlaybackState(state)) throw new UserDataError('播放同步结果无效。');
+    return state;
   }
   async backup() {
     const backup = await this.request('backup');

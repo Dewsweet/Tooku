@@ -21,4 +21,5 @@ export interface PlayerSnapshot {
   version: 1; entries: QueueEntry[]; currentId: string | null; position: number;
   repeat: 'off' | 'all' | 'one'; volume: number;
   shuffle?: boolean; originalOrder?: string[];
+  updatedAt?: number;
 }

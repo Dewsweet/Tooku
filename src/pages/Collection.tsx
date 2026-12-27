@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { AlbumGrid, Empty, PageTitle, QueryState, TrackList, useApi } from '../components/Common';
 import { ArtistGrid } from '../components/ArtistGrid';
@@ -6,6 +6,7 @@ import { FilterPills } from '../components/FilterPills';
 import type { Track } from '../domain/models';
 import { useMusicLibrary } from '../state/library';
 import { usePlayer } from '../features/player/engine';
+import { syncPlaybackNow } from '../storage/userSync';
 
 const favoriteFilters = [['songs', '歌曲'], ['albums', '专辑'], ['artists', '歌手']] as const;
 
@@ -25,5 +26,6 @@ export function Favorites({ addToPlaylist }: { addToPlaylist: (track: Track) => 
 }
 export function History({ addToPlaylist }: { addToPlaylist: (track: Track) => void }) {
   const history = usePlayer((s) => s.history);
+  useEffect(() => { void syncPlaybackNow(); }, []);
   return <><PageTitle title="最近听过" />{history.length ? <TrackList tracks={history.map((h) => h.track)} source={{ kind: 'collection', id: 'history' }} addToPlaylist={addToPlaylist} /> : <Empty title="让音乐留下足迹">开始听歌，达到收听阈值后会记录在这里。</Empty>}</>;
 }
