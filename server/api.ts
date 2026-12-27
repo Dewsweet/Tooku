@@ -302,8 +302,16 @@ export function createUserApi(options: { upstream?: string; filename?: string; s
         if (req.method === 'GET') { send(200, connect.snapshot(session.owner)); return; }
         if (req.method === 'PUT') {
           const data = await body(req, maxConnectBodyBytes + 4096);
-          if (Object.keys(data).some((key) => !['deviceId', 'name', 'platform', 'claimActive', 'playback'].includes(key))) throw new DataError(400, '设备状态参数无效。');
-          send(200, connect.updateState(session.owner, { deviceId: data.deviceId, name: data.name, platform: data.platform, claimActive: data.claimActive, playback: data.playback })); return;
+          if (Object.keys(data).some((key) => !['deviceId', 'name', 'platform', 'claimActive', 'baseVersion', 'playback', 'playbackPatch'].includes(key))) throw new DataError(400, '设备状态参数无效。');
+          send(200, connect.updateState(session.owner, {
+            deviceId: data.deviceId,
+            name: data.name,
+            platform: data.platform,
+            claimActive: data.claimActive,
+            baseVersion: data.baseVersion,
+            playback: data.playback,
+            playbackPatch: data.playbackPatch,
+          })); return;
         }
       }
       if (path === '/api/tooku/connect/command' && req.method === 'POST') {
@@ -313,8 +321,8 @@ export function createUserApi(options: { upstream?: string; filename?: string; s
       }
       if (path === '/api/tooku/connect/transfer' && req.method === 'POST') {
         const data = await body(req, maxConnectBodyBytes + 4096);
-        if (Object.keys(data).some((key) => !['deviceId', 'targetDeviceId', 'play', 'playback'].includes(key))) throw new DataError(400, '设备切换参数无效。');
-        send(200, connect.transfer(session.owner, { deviceId: data.deviceId, targetDeviceId: data.targetDeviceId, play: data.play, playback: data.playback })); return;
+        if (Object.keys(data).some((key) => !['deviceId', 'targetDeviceId', 'play', 'playback', 'playbackPatch'].includes(key))) throw new DataError(400, '设备切换参数无效。');
+        send(200, connect.transfer(session.owner, { deviceId: data.deviceId, targetDeviceId: data.targetDeviceId, play: data.play, playback: data.playback, playbackPatch: data.playbackPatch })); return;
       }
       if (path === '/api/tooku/revisions' && req.method === 'GET') { send(200, store.previous(session.owner)); return; }
       if (path === '/api/tooku/backup' && req.method === 'GET') {

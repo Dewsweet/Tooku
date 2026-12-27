@@ -32,11 +32,36 @@ export interface ConnectSnapshot {
   version: number;
 }
 
+export interface ConnectPlaybackPatch {
+  queueSignature: string;
+  currentId: string | null;
+  status: ConnectPlaybackStatus;
+  position: number;
+  duration: number;
+  repeat: 'off' | 'all' | 'one';
+  shuffle: boolean;
+  updatedAt: number;
+}
+
+export interface ConnectProgressEvent {
+  version: number;
+  activeDeviceId: string | null;
+  queueSignature: string;
+  currentId: string | null;
+  status: ConnectPlaybackStatus;
+  position: number;
+  duration: number;
+  repeat: 'off' | 'all' | 'one';
+  shuffle: boolean;
+  updatedAt: number;
+}
+
 export interface ConnectTransferEvent {
   targetDeviceId: string;
   fromDeviceId: string | null;
   play: boolean;
   playback: ConnectPlaybackState | null;
+  transferId?: number;
 }
 
 export type ConnectCommand =
@@ -166,11 +191,60 @@ export function isConnectSnapshot(v: unknown): v is ConnectSnapshot {
 }
 
 export function isConnectTransferEvent(v: unknown): v is ConnectTransferEvent {
-  return record(v) && keys(v, ['targetDeviceId', 'fromDeviceId', 'play', 'playback'])
+  return record(v) && keys(v, ['targetDeviceId', 'fromDeviceId', 'play', 'playback', 'transferId'])
     && isDeviceId(v.targetDeviceId)
     && (v.fromDeviceId === null || isDeviceId(v.fromDeviceId))
     && typeof v.play === 'boolean'
-    && (v.playback === null || isConnectPlaybackState(v.playback));
+    && (v.playback === null || isConnectPlaybackState(v.playback))
+    && (v.transferId === undefined || (typeof v.transferId === 'number' && Number.isSafeInteger(v.transferId) && v.transferId >= 0));
+}
+
+export function isConnectPlaybackPatch(v: unknown): v is ConnectPlaybackPatch {
+  return record(v) && keys(v, ['queueSignature', 'currentId', 'status', 'position', 'duration', 'repeat', 'shuffle', 'updatedAt'])
+    && typeof v.queueSignature === 'string' && v.queueSignature.length > 0 && v.queueSignature.length <= 128
+    && (v.currentId === null || safeId(v.currentId))
+    && playbackStatuses.includes(String(v.status) as ConnectPlaybackStatus)
+    && finite(v.position, 0, 1e9)
+    && finite(v.duration, 0, 1e9)
+    && ['off', 'all', 'one'].includes(String(v.repeat))
+    && typeof v.shuffle === 'boolean'
+    && finite(v.updatedAt, 0, 1e16);
+}
+
+export function isConnectProgressEvent(v: unknown): v is ConnectProgressEvent {
+  return record(v) && keys(v, ['version', 'activeDeviceId', 'queueSignature', 'currentId', 'status', 'position', 'duration', 'repeat', 'shuffle', 'updatedAt'])
+    && Number.isSafeInteger(v.version) && typeof v.version === 'number' && v.version >= 0
+    && (v.activeDeviceId === null || isDeviceId(v.activeDeviceId))
+    && typeof v.queueSignature === 'string' && v.queueSignature.length > 0 && v.queueSignature.length <= 128
+    && (v.currentId === null || safeId(v.currentId))
+    && playbackStatuses.includes(String(v.status) as ConnectPlaybackStatus)
+    && finite(v.position, 0, 1e9)
+    && finite(v.duration, 0, 1e9)
+    && ['off', 'all', 'one'].includes(String(v.repeat))
+    && typeof v.shuffle === 'boolean'
+    && finite(v.updatedAt, 0, 1e16);
+}
+
+export function connectQueueSignature(entries: readonly QueueEntry[], originalOrder?: readonly string[]): string {
+  // Fast FNV-1a 32-bit hash over entry IDs, track IDs and optional originalOrder to detect queue changes.
+  let hash = 0x811c9dc5;
+  const mix = (value: string) => {
+    for (let i = 0; i < value.length; i++) {
+      hash ^= value.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    hash ^= 0x1f;
+    hash = Math.imul(hash, 0x01000193);
+  };
+  for (const entry of entries) {
+    mix(entry.entryId);
+    mix(entry.track.id);
+  }
+  if (originalOrder?.length) {
+    mix('#');
+    for (const id of originalOrder) mix(id);
+  }
+  return `${entries.length}:${(hash >>> 0).toString(36)}`;
 }
 
 export function extrapolatePlaybackPosition(playback: ConnectPlaybackState, nowMs: number): number {

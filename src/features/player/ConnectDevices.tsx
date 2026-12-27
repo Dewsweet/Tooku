@@ -55,8 +55,8 @@ export function ConnectPanel({ onSelected }: { onSelected?: () => void }) {
           <span>
             {activeDevice
               ? (activeDevice.id === deviceId
-                ? (playing ? '正在此设备播放' : '此设备')
-                : (playing ? '正在此设备播放' : '当前活跃设备'))
+                ? (status === 'blocked' ? '需在此设备点击播放' : playing ? '正在此设备播放' : '此设备')
+                : (status === 'blocked' ? '需在该设备点击播放' : playing ? '正在此设备播放' : '当前活跃设备'))
               : '此设备'}
           </span>
         </span>

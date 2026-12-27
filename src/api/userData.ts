@@ -1,5 +1,5 @@
 import { isBackup, isPlaybackState, isUserDocument, type PlaybackState, type UserData } from '../domain/userData';
-import { isConnectPlaybackState, isConnectSnapshot, type ConnectCommand, type ConnectPlaybackState, type ConnectSnapshot, type DevicePlatform } from '../domain/connect';
+import { isConnectPlaybackState, isConnectSnapshot, type ConnectCommand, type ConnectPlaybackPatch, type ConnectPlaybackState, type ConnectSnapshot, type DevicePlatform } from '../domain/connect';
 import type { HistoryEntry, PlayerSnapshot } from '../domain/models';
 import { emptyRecommendationCredentials, type RecommendationCredentials } from '../domain/recommendations';
 import { tookuServiceProtocol } from '../domain/serviceProtocol';
@@ -107,20 +107,39 @@ export class UserDataApi {
     const params = new URLSearchParams({ deviceId, name, platform });
     return `/api/tooku/connect/events?${params.toString()}`;
   }
-  async updateConnectState(payload: { deviceId: string; name?: string; platform?: DevicePlatform; claimActive?: boolean; playback?: ConnectPlaybackState }): Promise<ConnectSnapshot> {
+  async updateConnectState(payload: { deviceId: string; name?: string; platform?: DevicePlatform; claimActive?: boolean; baseVersion?: number; playback?: ConnectPlaybackState }): Promise<ConnectSnapshot> {
     const state = await this.request('connect/state', 'PUT', payload, true);
     if (!isConnectSnapshot(state)) throw new UserDataError('设备状态无效。');
     return state;
   }
+  async updateConnectProgress(payload: { deviceId: string; claimActive?: boolean; baseVersion?: number; playbackPatch: ConnectPlaybackPatch }): Promise<
+    { synced: true; version: number; activeDeviceId: string | null }
+    | { synced: false; version: number; activeDeviceId: string | null; state: ConnectSnapshot }
+  > {
+    const result = await this.request('connect/state', 'PUT', payload, true);
+    if (!result || typeof result !== 'object') throw new UserDataError('设备进度状态无效。');
+    const synced = Reflect.get(result, 'synced');
+    const version = Reflect.get(result, 'version');
+    const activeDeviceId = Reflect.get(result, 'activeDeviceId');
+    if (typeof synced !== 'boolean' || typeof version !== 'number' || (activeDeviceId !== null && typeof activeDeviceId !== 'string')) {
+      throw new UserDataError('设备进度状态无效。');
+    }
+    if (synced) return { synced: true, version, activeDeviceId };
+    const state = Reflect.get(result, 'state');
+    if (!isConnectSnapshot(state)) throw new UserDataError('设备进度状态无效。');
+    return { synced: false, version, activeDeviceId, state };
+  }
   async sendConnectCommand(payload: { deviceId: string; targetDeviceId?: string; command: ConnectCommand }) {
     return await this.request('connect/command', 'POST', payload, true) as { ok: boolean; targetDeviceId: string };
   }
-  async transferConnect(payload: { deviceId: string; targetDeviceId: string; play?: boolean; playback?: ConnectPlaybackState | null }) {
+  async transferConnect(payload: { deviceId: string; targetDeviceId: string; play?: boolean; playback?: ConnectPlaybackState | null; playbackPatch?: ConnectPlaybackPatch }) {
     const result = await this.request('connect/transfer', 'POST', payload, true);
     if (!result || typeof result !== 'object' || !('state' in result) || !isConnectSnapshot(result.state)) throw new UserDataError('设备切换结果无效。');
     const rawPlayback = Reflect.get(result, 'playback');
     const playback = rawPlayback === null || rawPlayback === undefined ? null : (isConnectPlaybackState(rawPlayback) ? rawPlayback : null);
-    return { ok: true, state: result.state, playback, play: Reflect.get(result, 'play') === true };
+    const rawTransferId = Reflect.get(result, 'transferId');
+    const transferId = typeof rawTransferId === 'number' && Number.isSafeInteger(rawTransferId) ? rawTransferId : undefined;
+    return { ok: true, state: result.state, playback, play: Reflect.get(result, 'play') === true, transferId };
   }
   async backup() {
     const backup = await this.request('backup');
