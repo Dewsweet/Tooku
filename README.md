@@ -130,7 +130,7 @@ npm start
 ```yaml
 services:
   tooku:
-    image: dewsweet/tooku:v0.1.1
+    image: dewsweet/tooku:v0.1.2
     container_name: tooku
     restart: unless-stopped
     ports:
