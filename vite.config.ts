@@ -29,7 +29,7 @@ export default defineConfig(({ mode }) => {
         server.middlewares.use('/__tooku/health', (_req, res) => {
           res.setHeader('Content-Type', 'application/json');
           res.setHeader('Cache-Control', 'no-store');
-          res.end(JSON.stringify({ app: 'tooku', version: '0.1.0', persistence: 1, serviceProtocol: tookuServiceProtocol }));
+          res.end(JSON.stringify({ app: 'tooku', version: '0.1.1', persistence: 1, serviceProtocol: tookuServiceProtocol }));
         });
       },
     }, {

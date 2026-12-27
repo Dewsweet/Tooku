@@ -130,7 +130,7 @@ Save the following as `compose.yaml` and change `NAVIDROME_UPSTREAM` to your Nav
 ```yaml
 services:
   tooku:
-    image: dewsweet/tooku:v0.1.0
+    image: dewsweet/tooku:v0.1.1
     container_name: tooku
     restart: unless-stopped
     ports:
