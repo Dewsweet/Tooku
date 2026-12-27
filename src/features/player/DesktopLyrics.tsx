@@ -94,7 +94,7 @@ function DesktopLyricsControl({ track }: { track?: Track }) {
         const theme = getComputedStyle(document.documentElement);
         for (const token of themeTokens) pip.document.documentElement.style.setProperty(token, theme.getPropertyValue(token));
         pip.document.documentElement.style.fontFamily = theme.fontFamily;
-        pip.document.documentElement.style.colorScheme = usePreferences.getState().theme;
+        pip.document.documentElement.style.colorScheme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
       };
       syncTheme();
       const observer = new MutationObserver(syncTheme);

@@ -11,11 +11,12 @@ Tooku is a **third-party Navidrome web player**. It is a **personal project**, *
 ## Features
 
 - [x] **A decent-looking music player**
+- [x] **Cross-device sync & control (Tooku Connect)**: Live multi-device playback status and merged listening history, with remote transport/seek controls, one-click device handoff, and per-device volume.
 - [x] **Playlist management**: Create and edit playlists, reorder tracks by dragging, and organize playlists into folders.
 - [x] **Online lyrics**: Local lyrics take priority, with NetEase / QQ lookup, bilingual display, version selection and timing offsets.
 - [x] **AI recommendations**: Optionally connect Last.fm and AI services to generate music recommendations manually, with links to music platforms.
 - [x] **PWA**: Install through your browser and open Tooku in a standalone app window.
-- [x] **Accounts and personalization**: Light / dark modes, accent colors and custom images; account-based preferences, queues and history, with access across browsers, data export and restore.
+- [x] **Accounts and personalization**: Light / dark / system theme modes, accent colors and custom images; account-based preferences, queues and history, with access across browsers, data export and restore.
 
 ## Screenshots
 

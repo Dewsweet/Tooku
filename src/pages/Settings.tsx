@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from 'react';
-import { Moon, Sun, RefreshCw, ExternalLink, UserRound, Palette, SlidersHorizontal, Captions, Sparkles, Database } from 'lucide-react';
+import { Moon, Sun, Monitor, RefreshCw, ExternalLink, UserRound, Palette, SlidersHorizontal, Captions, Sparkles, Database } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { Select } from '../components/Select';
 import { PageTitle, QueryState, useApi } from '../components/Common';
@@ -94,6 +94,7 @@ export function Settings({ logout }: { logout: () => void }) {
             <div className="setting-row"><strong>明暗模式</strong><div className="theme-options" role="group" aria-label="明暗模式">
               <button aria-pressed={prefs.theme === 'light'} onClick={() => prefs.update({ theme: 'light' })}><Sun size={18} />浅色</button>
               <button aria-pressed={prefs.theme === 'dark'} onClick={() => prefs.update({ theme: 'dark' })}><Moon size={18} />深色</button>
+              <button aria-pressed={prefs.theme === 'system'} onClick={() => prefs.update({ theme: 'system' })}><Monitor size={18} />跟随系统</button>
             </div></div>
             <AccentColorControl />
             <div className="setting-row"><strong>界面字体</strong><Select aria-label="界面字体" value={fontFamily} onChange={(value) => useDisplayPreferences.getState().setFontFamily(value)}>{fontFamilies.map((font) => <option key={font.id} value={font.id}>{font.name}</option>)}</Select></div>
@@ -105,7 +106,7 @@ export function Settings({ logout }: { logout: () => void }) {
           <SettingsSection title="播放与操作">
             <div className="setting-row"><div><strong>音频策略</strong><p>遇到格式兼容问题时，可切换为 MP3。</p></div><Select aria-label="音频策略" value={mode} onChange={(value) => player.mode(value as 'original' | 'compatible')}><option value="original">原始音频</option><option value="compatible">兼容 MP3</option></Select></div>
             <div className="setting-row"><div><strong>淡入淡出</strong><p>切歌、暂停和继续播放时平滑调整音量。</p></div><div className="setting-range-control"><input id={fadeControlId} type="range" aria-label="淡入淡出" aria-valuetext={fadeDurationText} min={0} max={2000} step={100} value={prefs.fadeDurationMs} onChange={(event) => prefs.update({ fadeDurationMs: Number(event.target.value) })} /><output htmlFor={fadeControlId}>{fadeDurationText}</output></div></div>
-            <label className="setting-row"><span className="setting-copy"><strong>键盘快捷键</strong><span className="setting-description">空格播放 / 暂停，左右键跳转，Ctrl / ⌘ K 搜索。</span></span><input aria-label="键盘快捷键" className="settings-switch" type="checkbox" role="switch" checked={prefs.shortcuts} onChange={(e) => prefs.update({ shortcuts: e.target.checked })} /></label>
+            <label className="setting-row"><span className="setting-copy"><strong>键盘快捷键</strong><span className="setting-description">空格播放 / 暂停，左右键跳转，M 静音，L 展开歌词，Ctrl / ⌘ K 搜索。</span></span><input aria-label="键盘快捷键" className="settings-switch" type="checkbox" role="switch" checked={prefs.shortcuts} onChange={(e) => prefs.update({ shortcuts: e.target.checked })} /></label>
           </SettingsSection>
           <SettingsSection title="播放侧栏">
             <label className="setting-row"><strong>显示播放侧栏</strong><input className="settings-switch" type="checkbox" role="switch" checked={prefs.sidePanel} onChange={(e) => prefs.update({ sidePanel: e.target.checked })} /></label>

@@ -1,11 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { Link, useSearchParams } from 'react-router-dom';
-import { ArrowUpRight, ListMusic, Play, Plus, Search as SearchIcon } from 'lucide-react';
+import { ArrowUpRight, ListMusic, Play, Plus, Search as SearchIcon, X } from 'lucide-react';
 import { AlbumGrid, Cover, Empty, IconButton, QueryState, useApi } from '../components/Common';
 import { EntityArtwork } from '../components/EntityArtwork';
 import { ArtistLinks } from '../components/TrackLinks';
 import { playlistPlacement, useMusicLibrary } from '../state/library';
+import { useDisplayPreferences } from '../state/display';
 import { errorMessage, useSession } from '../state/session';
 import { player } from '../features/player/engine';
 import type { Track } from '../domain/models';
@@ -13,6 +14,11 @@ import type { Track } from '../domain/models';
 const filters = [['all', '全部'], ['playlists', '歌单'], ['artists', '歌手'], ['songs', '歌曲'], ['albums', '专辑']] as const;
 export function Search({ addToPlaylist }: { addToPlaylist: (track: Track) => void }) {
   const api = useApi(); const { libraryId, profile, defaultId } = useMusicLibrary(); const [params, setParams] = useSearchParams(); const term = params.get('q')?.trim() ?? '';
+  const recentSearches = useDisplayPreferences((s) => s.recentSearches);
+  const addRecentSearch = useDisplayPreferences((s) => s.addRecentSearch);
+  const removeRecentSearch = useDisplayPreferences((s) => s.removeRecentSearch);
+  const clearRecentSearches = useDisplayPreferences((s) => s.clearRecentSearches);
+  useEffect(() => { if (term) addRecentSearch(term); }, [term, addRecentSearch]);
   const filter = filters.some(([id]) => id === params.get('type')) ? params.get('type')! : 'all'; const [busy, setBusy] = useState<string | null>(null);
   const query = useInfiniteQuery({ queryKey: [api.identity, 'search', term, libraryId], enabled: Boolean(term && libraryId), initialPageParam: 0,
     queryFn: ({ pageParam, signal }) => api.search(term, pageParam, signal, libraryId), getNextPageParam: (last, pages) => Math.max(last.songs.length, last.albums.length, last.artists.length) === 30 ? pages.length * 30 : undefined });
@@ -45,6 +51,13 @@ export function Search({ addToPlaylist }: { addToPlaylist: (track: Track) => voi
     </div>}
     {show('playlists') && playlists.error && <QueryState pending={false} error={playlists.error} retry={() => playlists.refetch()} />}
     {!loading && !error && (term || filter === 'songs' || filter === 'playlists') && !hasResults && !playlists.isPending && <Empty title={term ? '没有找到匹配的音乐' : '这里暂时没有内容'}>试试其他关键词，或切换搜索分类。</Empty>}
+    {!term && recentSearches.length > 0 && <section className="recent-searches" aria-label="最近搜索">
+      <div className="recent-searches-heading"><h2>最近搜索</h2><button type="button" className="text-button" onClick={clearRecentSearches}>清空</button></div>
+      <div className="recent-search-list">{recentSearches.map((item) => <span className="recent-search-chip" key={item}>
+        <button type="button" className="recent-search-term" onClick={() => { const next = new URLSearchParams(params); next.set('q', item); setParams(next); }}>{item}</button>
+        <button type="button" className="recent-search-remove" aria-label={`移除搜索记录 ${item}`} onClick={() => removeRecentSearch(item)}><X size={13} /></button>
+      </span>)}</div>
+    </section>}
     {!term && filter !== 'songs' && filter !== 'playlists' && <><div className="search-browse-heading"><SearchIcon size={22} /><h1>浏览音乐</h1></div><QueryState pending={recent.isLoading} error={recent.error} retry={() => recent.refetch()} />{recent.data && <AlbumGrid albums={recent.data.slice(0, 12)} />}</>}
     {(term || filter === 'songs') && page.hasNextPage && <button className="load-more subtle-button" disabled={page.isFetchingNextPage} onClick={() => page.fetchNextPage()}>加载更多结果</button>}
     {term && filter === 'all' && hasResults && <p className="search-filter-hint">选择上方分类，查看完整结果</p>}

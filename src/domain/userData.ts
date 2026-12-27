@@ -3,7 +3,7 @@ import { isLyricsSettings, type LyricsSettings } from './lyrics/types.ts';
 import { isRecommendationProfile, type RecommendationProfile } from './recommendations.ts';
 
 export interface UserPreferences {
-  theme: 'light' | 'dark'; accent: string; sidePanel: boolean; panelWidth: number; trackColumns: number[];
+  theme: 'light' | 'dark' | 'system'; accent: string; sidePanel: boolean; panelWidth: number; trackColumns: number[];
   panelSections: { id: 'cover' | 'lyrics' | 'details' | 'queue'; enabled: boolean }[];
   lyricSize: number; lyricDelay: number; reducedMotion: boolean; shortcuts: boolean;
   fadeDurationMs?: number;
@@ -99,7 +99,7 @@ export function isUserData(v: unknown): v is UserData {
   if (!record(v) || !keys(v, ['version', 'preferences', 'profile', 'organization', 'queue', 'history', 'lyrics', 'recommendations']) || v.version !== 1 || v.lyrics !== undefined && !isLyricsSettings(v.lyrics) || v.recommendations !== undefined && !isRecommendationProfile(v.recommendations)) return false;
   const p = v.preferences; const art = v.profile; const o = v.organization; const q = v.queue;
   if (!record(p) || !keys(p, ['theme', 'accent', 'sidePanel', 'panelWidth', 'trackColumns', 'panelSections', 'lyricSize', 'lyricDelay', 'reducedMotion', 'shortcuts', 'fadeDurationMs'])
-    || !['light', 'dark'].includes(String(p.theme)) || typeof p.accent !== 'string' || !/^#[0-9a-f]{6}$/i.test(p.accent)
+    || !['light', 'dark', 'system'].includes(String(p.theme)) || typeof p.accent !== 'string' || !/^#[0-9a-f]{6}$/i.test(p.accent)
     || !['sidePanel', 'reducedMotion', 'shortcuts'].every((k) => typeof p[k] === 'boolean') || !finite(p.panelWidth, 280, 560)
     || !finite(p.lyricSize, 12, 100) || !finite(p.lyricDelay, -600000, 600000)
     || p.fadeDurationMs !== undefined && !finite(p.fadeDurationMs, 0, 2000)

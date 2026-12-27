@@ -63,6 +63,8 @@ interface ConnectSession {
   publishing: boolean;
   skipNextSelfTransferAt: number;
   lastVersion: number;
+  lastEventAt: number;
+  stops: (() => void)[];
 }
 
 let activeSession: ConnectSession | null = null;
@@ -169,54 +171,94 @@ export async function connectDeviceSession(api: MusicApi) {
   useConnect.setState({ deviceId, deviceName, platform, connected: false, activeDeviceId: null, devices: [], busy: false });
 
   const source = new EventSource(client.connectEventsUrl(deviceId, deviceName, platform));
-  const session: ConnectSession = { api, client, deviceId, source, publishing: false, skipNextSelfTransferAt: 0, lastVersion: 0 };
+  const session: ConnectSession = { api, client, deviceId, source, publishing: false, skipNextSelfTransferAt: 0, lastVersion: 0, lastEventAt: Date.now(), stops: [] };
   activeSession = session;
 
-  source.addEventListener('state', (event) => {
-    if (activeSession !== session || !(event instanceof MessageEvent) || typeof event.data !== 'string') return;
-    try {
-      const parsed: unknown = JSON.parse(event.data);
-      if (isConnectSnapshot(parsed)) applySnapshot(session, parsed);
-    } catch { /* ignore malformed event */ }
-  });
+  const bindSource = (stream: EventSource) => {
+    stream.addEventListener('open', () => {
+      if (activeSession !== session || session.source !== stream) return;
+      session.lastEventAt = Date.now();
+    });
+    stream.addEventListener('ping', () => {
+      if (activeSession !== session || session.source !== stream) return;
+      session.lastEventAt = Date.now();
+    });
 
-  source.addEventListener('command', (event) => {
-    if (activeSession !== session || !(event instanceof MessageEvent) || typeof event.data !== 'string') return;
-    try {
-      const parsed: unknown = JSON.parse(event.data);
-      if (parsed && typeof parsed === 'object' && 'command' in parsed && isConnectCommand(parsed.command)) {
-        executeRemoteCommandOnPlayer(session.api.identity, parsed.command);
+    stream.addEventListener('state', (event) => {
+      if (activeSession !== session || session.source !== stream || !(event instanceof MessageEvent) || typeof event.data !== 'string') return;
+      session.lastEventAt = Date.now();
+      try {
+        const parsed: unknown = JSON.parse(event.data);
+        if (isConnectSnapshot(parsed)) applySnapshot(session, parsed);
+      } catch { /* ignore malformed event */ }
+    });
+
+    stream.addEventListener('command', (event) => {
+      if (activeSession !== session || session.source !== stream || !(event instanceof MessageEvent) || typeof event.data !== 'string') return;
+      session.lastEventAt = Date.now();
+      try {
+        const parsed: unknown = JSON.parse(event.data);
+        if (parsed && typeof parsed === 'object' && 'command' in parsed && isConnectCommand(parsed.command)) {
+          executeRemoteCommandOnPlayer(session.api.identity, parsed.command);
+        }
+      } catch { /* ignore malformed event */ }
+    });
+
+    stream.addEventListener('deactivate', () => {
+      if (activeSession !== session || session.source !== stream) return;
+      session.lastEventAt = Date.now();
+      deactivateLocalPlayerForRemote(session.api.identity);
+    });
+
+    stream.addEventListener('transfer', (event) => {
+      if (activeSession !== session || session.source !== stream || !(event instanceof MessageEvent) || typeof event.data !== 'string') return;
+      session.lastEventAt = Date.now();
+      try {
+        const parsed: unknown = JSON.parse(event.data);
+        if (!isConnectTransferEvent(parsed) || parsed.targetDeviceId !== session.deviceId) return;
+        if (parsed.fromDeviceId === session.deviceId && Date.now() - session.skipNextSelfTransferAt < 5000) {
+          session.skipNextSelfTransferAt = 0;
+          return;
+        }
+        acceptTransferOnPlayer(session.api.identity, parsed.playback, parsed.play);
+      } catch { /* ignore malformed event */ }
+    });
+
+    stream.addEventListener('error', () => {
+      if (activeSession !== session || session.source !== stream) return;
+      if (stream.readyState === EventSource.CLOSED) {
+        useConnect.setState({ connected: false, activeDeviceId: null, devices: [] });
+        clearRemoteDisplayOnPlayer(session.api.identity);
+      } else {
+        useConnect.setState({ connected: false });
       }
-    } catch { /* ignore malformed event */ }
-  });
+    });
+  };
 
-  source.addEventListener('deactivate', () => {
+  bindSource(source);
+
+  const ensureAlive = (force = false) => {
     if (activeSession !== session) return;
-    deactivateLocalPlayerForRemote(session.api.identity);
-  });
+    const stale = Date.now() - session.lastEventAt > 35000;
+    if (!force && session.source.readyState === EventSource.OPEN && !stale && useConnect.getState().connected) return;
+    session.source.close();
+    session.lastVersion = 0;
+    session.lastEventAt = Date.now();
+    const next = new EventSource(session.client.connectEventsUrl(session.deviceId, currentDeviceName(), detectDevicePlatform()));
+    session.source = next;
+    bindSource(next);
+  };
 
-  source.addEventListener('transfer', (event) => {
-    if (activeSession !== session || !(event instanceof MessageEvent) || typeof event.data !== 'string') return;
-    try {
-      const parsed: unknown = JSON.parse(event.data);
-      if (!isConnectTransferEvent(parsed) || parsed.targetDeviceId !== session.deviceId) return;
-      if (parsed.fromDeviceId === session.deviceId && Date.now() - session.skipNextSelfTransferAt < 5000) {
-        session.skipNextSelfTransferAt = 0;
-        return;
-      }
-      acceptTransferOnPlayer(session.api.identity, parsed.playback, parsed.play);
-    } catch { /* ignore malformed event */ }
-  });
-
-  source.addEventListener('error', () => {
-    if (activeSession !== session) return;
-    if (source.readyState === EventSource.CLOSED) {
-      useConnect.setState({ connected: false, activeDeviceId: null, devices: [] });
-      clearRemoteDisplayOnPlayer(session.api.identity);
-    } else {
-      useConnect.setState({ connected: false });
-    }
-  });
+  if (typeof document !== 'undefined') {
+    const onVisibility = () => { if (document.visibilityState === 'visible') ensureAlive(false); };
+    document.addEventListener('visibilitychange', onVisibility);
+    session.stops.push(() => document.removeEventListener('visibilitychange', onVisibility));
+  }
+  if (typeof window !== 'undefined') {
+    const onOnline = () => ensureAlive(true);
+    window.addEventListener('online', onOnline);
+    session.stops.push(() => window.removeEventListener('online', onOnline));
+  }
 }
 
 export function disconnectDeviceSession() {
@@ -224,6 +266,7 @@ export function disconnectDeviceSession() {
   if (!session) return;
   activeSession = null;
   clearTimeout(session.publishTimer);
+  for (const stop of session.stops) stop();
   session.source.close();
   clearRemoteDisplayOnPlayer(session.api.identity);
   useConnect.setState({ connected: false, activeDeviceId: null, devices: [], busy: false });

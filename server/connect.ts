@@ -48,7 +48,7 @@ export class ConnectHub {
       for (const room of this.#rooms.values()) {
         for (const client of room.clients.values()) {
           if (!client.res.writableEnded && !client.res.destroyed) {
-            try { client.res.write(': ping\n\n'); } catch { /* ignore */ }
+            try { client.res.write('event: ping\ndata: {}\n\n'); } catch { /* ignore */ }
           }
         }
       }

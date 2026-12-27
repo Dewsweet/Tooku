@@ -22,8 +22,14 @@ export function normalizePanelSections(value: unknown): PanelSection[] {
   return [...sections, ...defaultPanelSections.filter((s) => !seen.has(s.id)).map((s) => ({ ...s }))];
 }
 
+export type ThemePreference = 'light' | 'dark' | 'system';
+export function resolveTheme(theme: ThemePreference): 'light' | 'dark' {
+  if (theme === 'system') return typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  return theme;
+}
+
 interface Preferences {
-  theme: 'light' | 'dark'; accent: string; sidePanel: boolean; panelWidth: number; trackColumns: number[]; panelSections: PanelSection[]; lyricSize: number; lyricDelay: number; reducedMotion: boolean; shortcuts: boolean;
+  theme: ThemePreference; accent: string; sidePanel: boolean; panelWidth: number; trackColumns: number[]; panelSections: PanelSection[]; lyricSize: number; lyricDelay: number; reducedMotion: boolean; shortcuts: boolean;
   fadeDurationMs: number;
   update: (patch: Partial<Omit<Preferences, 'update'>>) => void;
 }

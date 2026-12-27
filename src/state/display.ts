@@ -20,6 +20,21 @@ export const fontFamilyCss = (value: unknown) => fontFamilies.find((font) => fon
 export const gridColumnOptions = [3, 4, 5, 6, 8] as const;
 const normalizeGridColumns = (value: unknown) => gridColumnOptions.find((count) => count === value) ?? 4;
 export const normalizeVolume = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : undefined;
+export function normalizeRecentSearches(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const list: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim().slice(0, 80);
+    const key = trimmed.toLocaleLowerCase();
+    if (!trimmed || seen.has(key)) continue;
+    seen.add(key);
+    list.push(trimmed);
+    if (list.length >= 8) break;
+  }
+  return list;
+}
 export function detectDevicePlatform(): DevicePlatform {
   if (typeof navigator === 'undefined') return 'desktop';
   const ua = navigator.userAgent;
@@ -53,12 +68,21 @@ interface DisplayPreferences {
   gridColumns: { albums: number; artists: number };
   volume?: number;
   deviceName?: string;
+  recentSearches: string[];
+  showHistoryTime: boolean;
   setBaseFontSize: (value: number) => void; setFontFamily: (value: string) => void;
   setGridColumns: (kind: 'albums' | 'artists', value: number) => void;
   setVolume: (value: number) => void;
   setDeviceName: (value?: string) => void;
+  addRecentSearch: (value: string) => void;
+  removeRecentSearch: (value: string) => void;
+  clearRecentSearches: () => void;
+  setShowHistoryTime: (value: boolean) => void;
 }
-type PersistedDisplayPreferences = Pick<DisplayPreferences, 'baseFontSize' | 'fontFamily' | 'gridColumns' | 'volume' | 'deviceName'>;
+type PersistedDisplayPreferences = Pick<DisplayPreferences, 'baseFontSize' | 'fontFamily' | 'gridColumns' | 'volume' | 'deviceName'> & {
+  recentSearches?: string[];
+  showHistoryTime?: boolean;
+};
 
 // Display and device-only playback preferences follow this browser, outside account sync and backups.
 export const useDisplayPreferences = create<DisplayPreferences>()(persist((set) => ({
@@ -67,18 +91,30 @@ export const useDisplayPreferences = create<DisplayPreferences>()(persist((set) 
   gridColumns: { albums: 4, artists: 4 },
   volume: undefined,
   deviceName: undefined,
+  recentSearches: [],
+  showHistoryTime: true,
   setBaseFontSize: (value) => set({ baseFontSize: normalizeBaseFontSize(value) }),
   setFontFamily: (value) => set({ fontFamily: normalizeFontFamily(value) }),
   setGridColumns: (kind, value) => set((state) => ({ gridColumns: { ...state.gridColumns, [kind]: normalizeGridColumns(value) } })),
   setVolume: (value) => { const normalized = normalizeVolume(value); if (normalized !== undefined) set({ volume: normalized }); },
   setDeviceName: (value) => set({ deviceName: value ? normalizeDeviceName(value) ?? undefined : undefined }),
+  addRecentSearch: (value) => {
+    const trimmed = value.trim().slice(0, 80);
+    if (!trimmed) return;
+    set((state) => ({ recentSearches: normalizeRecentSearches([trimmed, ...state.recentSearches]) }));
+  },
+  removeRecentSearch: (value) => set((state) => ({ recentSearches: state.recentSearches.filter((item) => item !== value) })),
+  clearRecentSearches: () => set({ recentSearches: [] }),
+  setShowHistoryTime: (value) => set({ showHistoryTime: Boolean(value) }),
 }), {
   name: 'tooku-display', version: 1,
   storage: browserJsonStorage<PersistedDisplayPreferences>(),
-  partialize: ({ baseFontSize, fontFamily, gridColumns, volume, deviceName }) => ({
+  partialize: ({ baseFontSize, fontFamily, gridColumns, volume, deviceName, recentSearches, showHistoryTime }) => ({
     baseFontSize, fontFamily, gridColumns,
     ...(volume !== undefined ? { volume } : {}),
     ...(deviceName !== undefined ? { deviceName } : {}),
+    ...(recentSearches.length ? { recentSearches } : {}),
+    ...(showHistoryTime === false ? { showHistoryTime: false } : {}),
   }),
   merge: (stored, current) => ({ ...current,
     baseFontSize: normalizeBaseFontSize(stored && typeof stored === 'object' && 'baseFontSize' in stored ? stored.baseFontSize : undefined),
@@ -86,5 +122,7 @@ export const useDisplayPreferences = create<DisplayPreferences>()(persist((set) 
     gridColumns: normalizeGridPreferences(stored && typeof stored === 'object' && 'gridColumns' in stored ? stored.gridColumns : undefined),
     volume: normalizeVolume(stored && typeof stored === 'object' && 'volume' in stored ? stored.volume : undefined),
     deviceName: stored && typeof stored === 'object' && 'deviceName' in stored ? normalizeDeviceName(stored.deviceName) ?? undefined : undefined,
+    recentSearches: normalizeRecentSearches(stored && typeof stored === 'object' && 'recentSearches' in stored ? stored.recentSearches : undefined),
+    showHistoryTime: !(stored && typeof stored === 'object' && 'showHistoryTime' in stored && stored.showHistoryTime === false),
   }),
 }));
