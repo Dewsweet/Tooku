@@ -1,4 +1,5 @@
 import { isBackup, isPlaybackState, isUserDocument, type PlaybackState, type UserData } from '../domain/userData';
+import { isConnectPlaybackState, isConnectSnapshot, type ConnectCommand, type ConnectPlaybackState, type ConnectSnapshot, type DevicePlatform } from '../domain/connect';
 import type { HistoryEntry, PlayerSnapshot } from '../domain/models';
 import { emptyRecommendationCredentials, type RecommendationCredentials } from '../domain/recommendations';
 import { tookuServiceProtocol } from '../domain/serviceProtocol';
@@ -101,6 +102,25 @@ export class UserDataApi {
     const state = await this.request('playback-state', 'PUT', input, false, options);
     if (!isPlaybackState(state)) throw new UserDataError('播放同步结果无效。');
     return state;
+  }
+  connectEventsUrl(deviceId: string, name: string, platform: DevicePlatform) {
+    const params = new URLSearchParams({ deviceId, name, platform });
+    return `/api/tooku/connect/events?${params.toString()}`;
+  }
+  async updateConnectState(payload: { deviceId: string; name?: string; platform?: DevicePlatform; claimActive?: boolean; playback?: ConnectPlaybackState }): Promise<ConnectSnapshot> {
+    const state = await this.request('connect/state', 'PUT', payload, true);
+    if (!isConnectSnapshot(state)) throw new UserDataError('设备状态无效。');
+    return state;
+  }
+  async sendConnectCommand(payload: { deviceId: string; targetDeviceId?: string; command: ConnectCommand }) {
+    return await this.request('connect/command', 'POST', payload, true) as { ok: boolean; targetDeviceId: string };
+  }
+  async transferConnect(payload: { deviceId: string; targetDeviceId: string; play?: boolean; playback?: ConnectPlaybackState | null }) {
+    const result = await this.request('connect/transfer', 'POST', payload, true);
+    if (!result || typeof result !== 'object' || !('state' in result) || !isConnectSnapshot(result.state)) throw new UserDataError('设备切换结果无效。');
+    const rawPlayback = Reflect.get(result, 'playback');
+    const playback = rawPlayback === null || rawPlayback === undefined ? null : (isConnectPlaybackState(rawPlayback) ? rawPlayback : null);
+    return { ok: true, state: result.state, playback, play: Reflect.get(result, 'play') === true };
   }
   async backup() {
     const backup = await this.request('backup');

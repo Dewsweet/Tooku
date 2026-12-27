@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { browserJsonStorage } from '../storage/browserStorage';
+import { normalizeDeviceName, type DevicePlatform } from '../domain/connect';
 
 export const baseFontSizes = [13, 14, 16, 18] as const;
 export type BaseFontSize = typeof baseFontSizes[number];
@@ -19,6 +20,28 @@ export const fontFamilyCss = (value: unknown) => fontFamilies.find((font) => fon
 export const gridColumnOptions = [3, 4, 5, 6, 8] as const;
 const normalizeGridColumns = (value: unknown) => gridColumnOptions.find((count) => count === value) ?? 4;
 export const normalizeVolume = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : undefined;
+export function detectDevicePlatform(): DevicePlatform {
+  if (typeof navigator === 'undefined') return 'desktop';
+  const ua = navigator.userAgent;
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(ua) ? 'mobile' : 'desktop';
+}
+export function defaultDeviceName(): string {
+  if (typeof navigator === 'undefined') return '浏览器';
+  const ua = navigator.userAgent;
+  const os = /iPhone/.test(ua) ? 'iPhone'
+    : /iPad/.test(ua) ? 'iPad'
+    : /Android/.test(ua) ? 'Android'
+    : /Windows/.test(ua) ? 'Windows'
+    : /Mac OS X|Macintosh/.test(ua) ? 'macOS'
+    : /Linux/.test(ua) ? 'Linux'
+    : '设备';
+  const browser = /Edg\//.test(ua) ? 'Edge'
+    : /Chrome\//.test(ua) && !/Chromium/.test(ua) ? 'Chrome'
+    : /Firefox\//.test(ua) ? 'Firefox'
+    : /Safari\//.test(ua) && !/Chrome\//.test(ua) ? 'Safari'
+    : '浏览器';
+  return `${os} · ${browser}`;
+}
 function normalizeGridPreferences(value: unknown) {
   return {
     albums: normalizeGridColumns(value && typeof value === 'object' && 'albums' in value ? value.albums : undefined),
@@ -29,11 +52,13 @@ interface DisplayPreferences {
   baseFontSize: BaseFontSize; fontFamily: FontFamily;
   gridColumns: { albums: number; artists: number };
   volume?: number;
+  deviceName?: string;
   setBaseFontSize: (value: number) => void; setFontFamily: (value: string) => void;
   setGridColumns: (kind: 'albums' | 'artists', value: number) => void;
   setVolume: (value: number) => void;
+  setDeviceName: (value?: string) => void;
 }
-type PersistedDisplayPreferences = Pick<DisplayPreferences, 'baseFontSize' | 'fontFamily' | 'gridColumns' | 'volume'>;
+type PersistedDisplayPreferences = Pick<DisplayPreferences, 'baseFontSize' | 'fontFamily' | 'gridColumns' | 'volume' | 'deviceName'>;
 
 // Display and device-only playback preferences follow this browser, outside account sync and backups.
 export const useDisplayPreferences = create<DisplayPreferences>()(persist((set) => ({
@@ -41,18 +66,25 @@ export const useDisplayPreferences = create<DisplayPreferences>()(persist((set) 
   fontFamily: 'source-sans',
   gridColumns: { albums: 4, artists: 4 },
   volume: undefined,
+  deviceName: undefined,
   setBaseFontSize: (value) => set({ baseFontSize: normalizeBaseFontSize(value) }),
   setFontFamily: (value) => set({ fontFamily: normalizeFontFamily(value) }),
   setGridColumns: (kind, value) => set((state) => ({ gridColumns: { ...state.gridColumns, [kind]: normalizeGridColumns(value) } })),
   setVolume: (value) => { const normalized = normalizeVolume(value); if (normalized !== undefined) set({ volume: normalized }); },
+  setDeviceName: (value) => set({ deviceName: value ? normalizeDeviceName(value) ?? undefined : undefined }),
 }), {
   name: 'tooku-display', version: 1,
   storage: browserJsonStorage<PersistedDisplayPreferences>(),
-  partialize: ({ baseFontSize, fontFamily, gridColumns, volume }) => ({ baseFontSize, fontFamily, gridColumns, ...(volume !== undefined ? { volume } : {}) }),
+  partialize: ({ baseFontSize, fontFamily, gridColumns, volume, deviceName }) => ({
+    baseFontSize, fontFamily, gridColumns,
+    ...(volume !== undefined ? { volume } : {}),
+    ...(deviceName !== undefined ? { deviceName } : {}),
+  }),
   merge: (stored, current) => ({ ...current,
     baseFontSize: normalizeBaseFontSize(stored && typeof stored === 'object' && 'baseFontSize' in stored ? stored.baseFontSize : undefined),
     fontFamily: normalizeFontFamily(stored && typeof stored === 'object' && 'fontFamily' in stored ? stored.fontFamily : undefined),
     gridColumns: normalizeGridPreferences(stored && typeof stored === 'object' && 'gridColumns' in stored ? stored.gridColumns : undefined),
     volume: normalizeVolume(stored && typeof stored === 'object' && 'volume' in stored ? stored.volume : undefined),
+    deviceName: stored && typeof stored === 'object' && 'deviceName' in stored ? normalizeDeviceName(stored.deviceName) ?? undefined : undefined,
   }),
 }));

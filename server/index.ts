@@ -56,4 +56,4 @@ const server = createServer(async (req, res) => {
 server.requestTimeout = 30000; server.headersTimeout = 15000;
 const port = Number(process.env.TOOKU_PORT || 18733);
 server.listen(port, process.env.TOOKU_HOST || '127.0.0.1', () => console.log(`Tooku listening on port ${port}`));
-for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { recommendations.close(); server.close(() => { api.close(); lyrics.close(); process.exit(0); }); server.closeIdleConnections(); });
+for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { recommendations.close(); api.closeConnections(); server.close(() => { api.close(); lyrics.close(); process.exit(0); }); server.closeIdleConnections(); });

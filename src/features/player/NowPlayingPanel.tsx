@@ -9,38 +9,43 @@ import { usePlayer, player } from './engine';
 import { Lyrics } from './Lyrics';
 import { PanelLayoutControls } from './PanelLayoutControls';
 import { QueuePanel } from './QueuePanel';
+import { ConnectPanel } from './ConnectDevices';
 import { useReducedMotion } from './playback-hooks';
 import './panel.css';
 
-export function NowPlayingPanel({ openQueue, openPlayer, onClose, queueOpen, closeQueue, queueTrigger }: {
+export function NowPlayingPanel({ openQueue, openPlayer, onClose, overlayMode, closeOverlay, overlayTrigger }: {
   openQueue: () => void; openPlayer: () => void; onClose: () => void;
-  queueOpen: boolean; closeQueue: () => void; queueTrigger: RefObject<HTMLElement | null>;
+  overlayMode: 'none' | 'queue' | 'devices'; closeOverlay: () => void; overlayTrigger: RefObject<HTMLElement | null>;
 }) {
   const entries = usePlayer((s) => s.entries); const currentId = usePlayer((s) => s.currentId); const currentIndex = entries.findIndex((e) => e.entryId === currentId); const current = entries[currentIndex];
   const prefs = usePreferences(); const [configuring, setConfiguring] = useState(false); const sections = normalizePanelSections(prefs.panelSections).filter((s) => s.enabled);
   const queuePreview = entries.slice(Math.max(0, currentIndex), Math.max(0, currentIndex) + 6);
   const reduced = useReducedMotion();
-  const [queuePresent, setQueuePresent] = useState(queueOpen);
-  const queueClose = useRef<HTMLButtonElement>(null);
+  const overlayOpen = overlayMode !== 'none';
+  const [mountedMode, setMountedMode] = useState<'none' | 'queue' | 'devices'>(overlayMode);
+  const overlayClose = useRef<HTMLButtonElement>(null);
   const base = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (queueOpen) { setQueuePresent(true); return; }
-    if (reduced) { setQueuePresent(false); return; }
-    const timer = setTimeout(() => setQueuePresent(false), 220);
+    if (overlayMode !== 'none') { setMountedMode(overlayMode); return; }
+    if (reduced) { setMountedMode('none'); return; }
+    const timer = setTimeout(() => setMountedMode('none'), 220);
     return () => clearTimeout(timer);
-  }, [queueOpen, reduced]);
+  }, [overlayMode, reduced]);
   useEffect(() => {
-    if (!queueOpen) return;
-    const previous = queueTrigger.current;
+    if (!overlayOpen) return;
+    const previous = overlayTrigger.current;
     const baseView = base.current;
-    queueClose.current?.focus({ preventScroll: true });
+    overlayClose.current?.focus({ preventScroll: true });
     return () => {
       const target = previous?.isConnected && !previous.closest('[inert]') ? previous : baseView?.querySelector<HTMLButtonElement>('.now-panel-heading button');
       target?.focus({ preventScroll: true });
     };
-  }, [queueOpen, queueTrigger]);
-  return <aside className="now-panel" aria-label="播放侧栏" data-queue-open={queueOpen}>
-    <div className="now-panel-base" ref={base} inert={queueOpen} aria-hidden={queueOpen}>
+  }, [overlayOpen, overlayTrigger]);
+  const shownMode = overlayMode !== 'none' ? overlayMode : mountedMode;
+  const overlayTitle = shownMode === 'devices' ? '播放设备' : '播放队列';
+  const overlayCloseLabel = shownMode === 'devices' ? '关闭播放设备' : '关闭播放队列';
+  return <aside className="now-panel" aria-label="播放侧栏" data-queue-open={overlayOpen}>
+    <div className="now-panel-base" ref={base} inert={overlayOpen} aria-hidden={overlayOpen}>
       <header className="now-panel-heading"><h2>正在播放</h2><div><IconButton label="调整侧栏版块" onClick={() => setConfiguring(true)}><SlidersHorizontal size={17} /></IconButton><IconButton label="关闭播放侧栏" onClick={onClose}><X size={19} /></IconButton></div></header>
       <ScrollArea className="now-panel-scroll" label="播放侧栏滚动条"><div className="now-panel-stack" key={sections.map((s) => s.id).join('-')}>
       {!sections.length && <div className="panel-placeholder"><SlidersHorizontal size={28} /><p>按你的习惯安排这里</p><button className="subtle-button" onClick={() => setConfiguring(true)}>选择显示版块</button></div>}
@@ -52,10 +57,10 @@ export function NowPlayingPanel({ openQueue, openPlayer, onClose, queueOpen, clo
       </section>)}
       </div></ScrollArea>
     </div>
-    <div className="now-panel-queue-layer" role="region" aria-label="播放队列" data-open={queueOpen} inert={!queueOpen} aria-hidden={!queueOpen}>
-      {(queueOpen || queuePresent) && <>
-        <header className="now-panel-heading"><h2>播放队列</h2><IconButton ref={queueClose} label="关闭播放队列" onClick={closeQueue}><X size={19} /></IconButton></header>
-        <ScrollArea className="now-panel-scroll" label="播放队列滚动条"><QueuePanel /></ScrollArea>
+    <div className="now-panel-queue-layer" role="region" aria-label={overlayTitle} data-open={overlayOpen} inert={!overlayOpen} aria-hidden={!overlayOpen}>
+      {shownMode !== 'none' && <>
+        <header className="now-panel-heading"><h2>{overlayTitle}</h2><IconButton ref={overlayClose} label={overlayCloseLabel} onClick={closeOverlay}><X size={19} /></IconButton></header>
+        <ScrollArea className="now-panel-scroll" label={`${overlayTitle}滚动条`}>{shownMode === 'devices' ? <ConnectPanel /> : <QueuePanel />}</ScrollArea>
       </>}
     </div>
     {configuring && <Modal title="调整播放侧栏" onClose={() => setConfiguring(false)}><PanelLayoutControls /></Modal>}

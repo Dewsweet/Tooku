@@ -2,7 +2,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomBytes, createHash } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { UserStore, DataError } from './store.ts';
+import { ConnectHub } from './connect.ts';
 import type { HistoryEntry, PlayerSnapshot } from '../src/domain/models.ts';
+import { maxConnectBodyBytes } from '../src/domain/connect.ts';
 import { isHistoryList, isPlayerSnapshot, isUserData, maxPlaybackStateBytes, maxUserDataBytes } from '../src/domain/userData.ts';
 import { emptyRecommendationCredentials, type RecommendationCredentials } from '../src/domain/recommendations.ts';
 import { CredentialVault, sessionLifetime } from './vault.ts';
@@ -83,6 +85,7 @@ export function createUserApi(options: { upstream?: string; filename?: string; s
   const vault = new CredentialVault(options.securityFilename ?? (filename === ':memory:' ? ':memory:' : resolve(dirname(filename), 'tooku-security.sqlite')), options.keyFile ?? process.env.TOOKU_SECRET_KEY_FILE);
   const store = new UserStore(filename);
   const now = options.now ?? Date.now;
+  const connect = new ConnectHub({ now });
   const sessions = new Map<string, { owner: string; expires: number }>();
   const attempts = new Map<string, { count: number; reset: number }>();
   const connectionAttempts = new Map<string, { count: number; reset: number }>();
@@ -286,6 +289,33 @@ export function createUserApi(options: { upstream?: string; filename?: string; s
         if (data.queueAgeMs !== undefined && (typeof data.queueAgeMs !== 'number' || !Number.isFinite(data.queueAgeMs) || data.queueAgeMs < 0)) throw new DataError(400, '播放同步时间参数无效。');
         send(200, store.syncPlayback(session.owner, { queue, queueAgeMs: data.queueAgeMs as number | undefined, history }, now())); return;
       }
+      if (path === '/api/tooku/connect/events' && req.method === 'GET') {
+        const url = new URL(req.url ?? '/', 'http://localhost');
+        connect.subscribe(session.owner, req, res, {
+          deviceId: url.searchParams.get('deviceId'),
+          name: url.searchParams.get('name'),
+          platform: url.searchParams.get('platform'),
+        });
+        return;
+      }
+      if (path === '/api/tooku/connect/state') {
+        if (req.method === 'GET') { send(200, connect.snapshot(session.owner)); return; }
+        if (req.method === 'PUT') {
+          const data = await body(req, maxConnectBodyBytes + 4096);
+          if (Object.keys(data).some((key) => !['deviceId', 'name', 'platform', 'claimActive', 'playback'].includes(key))) throw new DataError(400, '设备状态参数无效。');
+          send(200, connect.updateState(session.owner, { deviceId: data.deviceId, name: data.name, platform: data.platform, claimActive: data.claimActive, playback: data.playback })); return;
+        }
+      }
+      if (path === '/api/tooku/connect/command' && req.method === 'POST') {
+        const data = await body(req, maxConnectBodyBytes + 4096);
+        if (Object.keys(data).some((key) => !['deviceId', 'targetDeviceId', 'command'].includes(key))) throw new DataError(400, '控制指令参数无效。');
+        send(200, connect.sendCommand(session.owner, { deviceId: data.deviceId, targetDeviceId: data.targetDeviceId, command: data.command })); return;
+      }
+      if (path === '/api/tooku/connect/transfer' && req.method === 'POST') {
+        const data = await body(req, maxConnectBodyBytes + 4096);
+        if (Object.keys(data).some((key) => !['deviceId', 'targetDeviceId', 'play', 'playback'].includes(key))) throw new DataError(400, '设备切换参数无效。');
+        send(200, connect.transfer(session.owner, { deviceId: data.deviceId, targetDeviceId: data.targetDeviceId, play: data.play, playback: data.playback })); return;
+      }
       if (path === '/api/tooku/revisions' && req.method === 'GET') { send(200, store.previous(session.owner)); return; }
       if (path === '/api/tooku/backup' && req.method === 'GET') {
         const current = store.read(session.owner); if (!current.data) throw new DataError(404, '尚无服务器数据。');
@@ -323,5 +353,6 @@ export function createUserApi(options: { upstream?: string; filename?: string; s
       return connection && connection.expires > now() ? connection.upstream : undefined;
     },
     refreshNativeToken(token: string, value: string) { const session = vault.session(token, now()); if (session) { session.nativeToken = value; vault.updateSession(token, session); } },
-    close() { clearInterval(sweep); sessions.clear(); connections.clear(); attempts.clear(); connectionAttempts.clear(); for (const [key, grant] of playbackGrants) revokeGrant(key, grant); store.close(); vault.close(); } };
+    closeConnections() { connect.close(); },
+    close() { clearInterval(sweep); connect.close(); sessions.clear(); connections.clear(); attempts.clear(); connectionAttempts.clear(); for (const [key, grant] of playbackGrants) revokeGrant(key, grant); store.close(); vault.close(); } };
 }

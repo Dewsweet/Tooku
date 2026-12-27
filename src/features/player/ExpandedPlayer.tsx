@@ -12,8 +12,9 @@ import { PlayerPages } from './PlayerPages';
 import { ScrollingText } from './ScrollingText';
 import { player, usePlayer } from './engine';
 import { Favorite, Progress, Transport } from './PlayerUI';
+import { ConnectDeviceButton } from './ConnectDevices';
 
-export function LyricsPlayer({ onClose, addToPlaylist }: { onClose: () => void; addToPlaylist: (track: Track) => void }) {
+export function LyricsPlayer({ onClose, addToPlaylist, openDevices }: { onClose: () => void; addToPlaylist: (track: Track) => void; openDevices?: () => void }) {
   const [lyricToolbar, setLyricToolbar] = useState<HTMLDivElement | null>(null);
   const state = usePlayer(); const track = state.entries.find((e) => e.entryId === state.currentId)?.track;
   const api = useApi(); const menu = useContextMenu(); const navigate = useNavigate();
@@ -42,7 +43,7 @@ export function LyricsPlayer({ onClose, addToPlaylist }: { onClose: () => void; 
   }}>
     <div className="room-backdrop" aria-hidden="true"><Cover id={track?.coverArt} size={240} /></div>
     <PlayerPages controls={<><div className="room-artwork-slot"><div key={track?.id} className="room-artwork"><Cover id={track?.coverArt} size={900} /><div className="artwork-sheen" /></div></div>
-      <div className="room-song"><div key={track?.id} className="room-song-copy"><h1><ScrollingText text={track?.title ?? '选择一首喜欢的歌'} /></h1><p><ScrollingText text={track?.artist ?? 'Tooku'} /></p></div><div className="room-song-actions"><Favorite track={track} /><IconButton label="当前歌曲更多选项" aria-haspopup="menu" disabled={!track} onClick={(event) => menu(event, items)}><Ellipsis size={22} /></IconButton></div></div>
+      <div className="room-song"><div key={track?.id} className="room-song-copy"><h1><ScrollingText text={track?.title ?? '选择一首喜欢的歌'} /></h1><p><ScrollingText text={track?.artist ?? 'Tooku'} /></p></div><div className="room-song-actions"><ConnectDeviceButton size={21} onToggle={openDevices ? () => { onClose(); openDevices(); } : undefined} /><Favorite track={track} /><IconButton label="当前歌曲更多选项" aria-haspopup="menu" disabled={!track} onClick={(event) => menu(event, items)}><Ellipsis size={22} /></IconButton></div></div>
       <Progress context="room" /><Transport large />
       {state.status === 'blocked' && !state.error && <div className="room-error" role="status">点击播放以继续</div>}
       {state.error && <div className="room-error" role="alert"><p>{state.error}</p><button className="text-button" onClick={() => player.mode('compatible')}>使用兼容模式重试</button></div>}

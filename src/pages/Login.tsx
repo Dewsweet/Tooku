@@ -4,6 +4,7 @@ import { ApiError, MusicApi, normalizeServer, testServerConnection } from '../ap
 import { useSession, errorMessage } from '../state/session';
 import { player } from '../features/player/engine';
 import { connectUserSync, disconnectUserSync, useUserSync } from '../storage/userSync';
+import { connectDeviceSession, disconnectDeviceSession } from '../storage/deviceConnect';
 import { TookuMark } from '../components/TookuMark';
 import { enterWorkspace } from '../features/session/enterWorkspace';
 import { readLoginServer, rememberLoginServer } from '../storage/loginServer';
@@ -70,6 +71,7 @@ export function Login() {
       const version = await connected.connect(enteredPassword); setPassword(''); await connectUserSync(connected);
       if (connected.managed && !connected.persistent) throw new ApiError(`未能建立持久登录。${useUserSync.getState().message}`);
       await player.attach(connected);
+      void connectDeviceSession(connected);
       await enterWorkspace(() => {
         rememberLoginServer(address);
         useSession.getState().setSession(connected, version);
@@ -77,7 +79,7 @@ export function Login() {
         const syncWarning = ['review', 'offline'].includes(sync.status) ? `${sync.message} 入口：头像 → 账户与设置 → 用户数据。` : '';
         useSession.getState().notify([syncWarning, browserStorageWarning()].filter(Boolean).join(' '));
       });
-    } catch (error) { disconnectUserSync(); api?.dispose(); setError(errorMessage(error)); } finally { inFlight.current = false; setPending(false); }
+    } catch (error) { disconnectDeviceSession(); disconnectUserSync(); api?.dispose(); setError(errorMessage(error)); } finally { inFlight.current = false; setPending(false); }
   }
   return <div className="login-page">
     <header className="login-header">

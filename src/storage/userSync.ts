@@ -15,6 +15,7 @@ import { defaultRecommendationSettings } from '../domain/recommendations';
 import { defaultLyricsSettings } from '../domain/lyrics/types';
 import { holdPlaybackSnapshots, onProfileSave, readProfile, writeLocalData } from './local';
 import { applySyncedHistory, applySyncedQueue, isPlaybackActive, persistPlaybackNow } from './playbackBridge';
+import { isControllingRemote } from './connectBridge';
 
 type SyncStatus = 'local' | 'review' | 'ready' | 'saving' | 'conflict' | 'offline';
 interface SyncState { status: SyncStatus; message: string; remote: UserDocument | null; identity: string; }
@@ -213,7 +214,7 @@ async function reconcileRemotePlayback(c: Connection, remoteQueue: PlayerSnapsho
 
   if (!c.queueDirty && remoteQueue !== null) {
     if (!samePlaybackQueue(remoteQueue, c.queue)) {
-      if (!updateLivePlayer || !isPlaybackActive(c.api.identity)) {
+      if (!updateLivePlayer || (!isPlaybackActive(c.api.identity) && !isControllingRemote(c.api.identity))) {
         if (updateLivePlayer) applySyncedQueue(c.api.identity, remoteQueue);
         c.queue = remoteQueue;
         await writeLocalData(c.api.identity, 'queue', remoteQueue);

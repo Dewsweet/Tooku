@@ -10,6 +10,7 @@ import { PlaybackSourceLink, ArtistLinks } from '../../components/TrackLinks';
 import { FullscreenButton } from './FullscreenButton';
 import { ScrollingText } from './ScrollingText';
 import { DesktopLyricsButton } from './DesktopLyrics';
+import { ConnectDeviceButton, ConnectRemoteBanner } from './ConnectDevices';
 
 export function Progress({ context = 'dock' }: { context?: 'dock' | 'room' }) {
   const position = usePlaybackPosition(); const duration = usePlayer((s) => s.duration); const entryId = usePlayer((s) => s.currentId);
@@ -158,7 +159,7 @@ function useMobileTrackSwipe(enabled: boolean, available: boolean, canNext: bool
   };
 }
 
-export function PlayerBar({ openQueue, openLyrics, queueOpen = false, mobile = false }: { openQueue: () => void; openLyrics: () => void; queueOpen?: boolean; mobile?: boolean }) {
+export function PlayerBar({ openQueue, openDevices, openLyrics, queueOpen = false, devicesOpen = false, mobile = false }: { openQueue: () => void; openDevices?: () => void; openLyrics: () => void; queueOpen?: boolean; devicesOpen?: boolean; mobile?: boolean }) {
   const state = usePlayer(); const current = state.entries.find((e) => e.entryId === state.currentId);
   const title = current ? <PlaybackSourceLink entry={current} /> : '选择一首歌';
   const artists = current && <ArtistLinks track={current.track} resolve />;
@@ -167,9 +168,10 @@ export function PlayerBar({ openQueue, openLyrics, queueOpen = false, mobile = f
   const currentTrack = <><button className="now-playing" onClick={openLyrics} disabled={!current} aria-label={current ? `展开播放器：${current.track.title}` : '选择歌曲开始播放'}><span className="dock-art"><Cover id={current?.track.coverArt} size={160} className="mini-cover" /><span className="dock-expand"><ChevronUp size={19} /></span></span></button>
     <div key={current?.entryId} className="dock-metadata"><strong>{mobile && current ? <ScrollingText text={current.track.title}>{title}</ScrollingText> : title}</strong><small>{mobile && current ? <ScrollingText text={current.track.artist}>{artists}</ScrollingText> : artists}</small></div></>;
   return <footer className={`player-bar playback-dock ${current ? 'has-track' : ''}`} aria-label="音乐播放器">
+    <ConnectRemoteBanner onOpen={openDevices} />
     <div className="dock-track" {...trackSwipe}>{mobile ? <><div className="dock-swipe-panel dock-swipe-current">{currentTrack}</div>{previousPreview && <SwipeTrackPreview entry={previousPreview} direction="previous" />}{nextPreview && <SwipeTrackPreview entry={nextPreview} direction="next" />}</> : <>{currentTrack}<Favorite track={current?.track} compact /></>}</div>
     {!mobile && <div className="player-center"><Transport /><Progress /></div>}
-    <div className="player-right">{mobile && <Favorite track={current?.track} compact />}<IconButton label={`播放队列，${state.entries.length} 首`} aria-pressed={queueOpen} onClick={openQueue}><ListMusic size={21} /></IconButton>{!mobile && <><Volume /><DesktopLyricsButton track={current?.track} /></>}{mobile ? <PlayPauseButton /> : <FullscreenButton disabled={!current} openPlayer={openLyrics} />}</div>
+    <div className="player-right">{mobile && <Favorite track={current?.track} compact />}<IconButton label={`播放队列，${state.entries.length} 首`} aria-pressed={queueOpen} onClick={openQueue}><ListMusic size={21} /></IconButton>{!mobile && <><ConnectDeviceButton open={devicesOpen} onToggle={openDevices} /><Volume /><DesktopLyricsButton track={current?.track} /></>}{mobile ? <PlayPauseButton /> : <FullscreenButton disabled={!current} openPlayer={openLyrics} />}</div>
     {state.error && <div className="player-error" role="alert"><span>{state.error}</span><button onClick={() => player.play()}>重试</button><button onClick={() => player.mode('compatible')}>兼容模式</button></div>}
   </footer>;
 }

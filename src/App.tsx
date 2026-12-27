@@ -1,5 +1,6 @@
 import { mobileLayoutQuery, useMediaQuery } from './components/useMediaQuery';
 import { MobileQueueSheet } from './features/player/MobileQueueSheet';
+import { MobileConnectSheet } from './features/player/ConnectDevices';
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { NavLink, Route, Routes, useNavigate, useLocation, Navigate } from 'react-router-dom';
 import { Disc3, Mic2, Heart, Clock3, X, Sparkles } from 'lucide-react';
@@ -17,6 +18,7 @@ import { IconButton } from './components/Common';
 import type { Track } from './domain/models';
 import { clearProfile } from './storage/local';
 import { disconnectUserSync, prepareUserDataLogout } from './storage/userSync';
+import { disconnectDeviceSession } from './storage/deviceConnect';
 import { useMusicLibrary } from './state/library';
 import { PlaylistTree } from './features/library/Organization';
 import { NowPlayingPanel } from './features/player/NowPlayingPanel';
@@ -43,17 +45,17 @@ export default function App() {
   useEffect(() => { document.documentElement.style.setProperty('--ui-font-scale', String(normalizeBaseFontSize(baseFontSize) / 14)); }, [baseFontSize]);
   useEffect(() => { document.documentElement.style.setProperty('--ui-font-family', fontFamilyCss(fontFamily)); }, [fontFamily]);
   const api = useSession((s) => s.api); const notice = useSession((s) => s.notice); const prefs = usePreferences(); const navigate = useNavigate();
-  const [queue, setQueue] = useState(false); const [lyrics, setLyrics] = useState(false); const [adding, setAdding] = useState<Track | null>(null); const [menu, setMenu] = useState(false);
-  const queueTrigger = useRef<HTMLElement | null>(null);
+  const [panelMode, setPanelMode] = useState<'none' | 'queue' | 'devices'>('none'); const [lyrics, setLyrics] = useState(false); const [adding, setAdding] = useState<Track | null>(null); const [menu, setMenu] = useState(false);
+  const panelTrigger = useRef<HTMLElement | null>(null);
   const leaving = useRef(false);
   const mobile = useMediaQuery(mobileLayoutQuery);
-  useEffect(() => { setQueue(false); setPanelOverlay(false); }, [mobile]);
+  useEffect(() => { setPanelMode('none'); setPanelOverlay(false); }, [mobile]);
   useEffect(() => { if (!menu || !mobile) return; const handle = (event: KeyboardEvent) => { if (event.key === 'Escape') { setMenu(false); document.getElementById('tooku-menu-toggle')?.focus(); } }; window.addEventListener('keydown', handle); return () => window.removeEventListener('keydown', handle); }, [menu, mobile]);
   const currentId = usePlayer((s) => s.currentId); const library = useMusicLibrary();
   const [compactPanel, setCompactPanel] = useState(() => window.matchMedia('(max-width: 1199px)').matches); const [panelOverlay, setPanelOverlay] = useState(false);
   useEffect(() => { const media = window.matchMedia('(max-width: 1199px)'); const change = () => { setCompactPanel(media.matches); setPanelOverlay(false); }; media.addEventListener('change', change); return () => media.removeEventListener('change', change); }, []);
   const panelVisible = !mobile && (compactPanel ? panelOverlay : prefs.sidePanel);
-  useEffect(() => { if (!panelOverlay && !queue) return; const close = (event: KeyboardEvent) => { if (event.key === 'Escape' && !document.querySelector('dialog[open]')) { if (queue) setQueue(false); else { setPanelOverlay(false); document.getElementById('tooku-panel-toggle')?.focus(); } } }; window.addEventListener('keydown', close); return () => window.removeEventListener('keydown', close); }, [panelOverlay, queue]);
+  useEffect(() => { if (!panelOverlay && panelMode === 'none') return; const close = (event: KeyboardEvent) => { if (event.key === 'Escape' && !document.querySelector('dialog[open]')) { if (panelMode !== 'none') setPanelMode('none'); else { setPanelOverlay(false); document.getElementById('tooku-panel-toggle')?.focus(); } } }; window.addEventListener('keydown', close); return () => window.removeEventListener('keydown', close); }, [panelOverlay, panelMode]);
   const location = useLocation(); const contentRef = useRef<HTMLElement>(null);
   useEffect(() => { if (contentRef.current) contentRef.current.scrollTop = 0; setPanelOverlay(false); setMenu(false); }, [location.pathname, location.search, library.libraryId]);
   useEffect(() => { if (api && !player.connectedTo(api)) void player.attach(api); }, [api]);
@@ -65,16 +67,16 @@ export default function App() {
     leaving.current = true;
     try { player.persist(); await prepareUserDataLogout(); await api.logout(); }
     catch (error) { useSession.getState().notify(errorMessage(error)); leaving.current = false; return; }
-    player.persist(); player.logout(); disconnectUserSync(); queryClient.cancelQueries(); api.dispose(); queryClient.clear(); useSession.getState().setSession(null);
+    player.persist(); player.logout(); disconnectDeviceSession(); disconnectUserSync(); queryClient.cancelQueries(); api.dispose(); queryClient.clear(); useSession.getState().setSession(null);
     if (clear) clearProfile(api.identity).catch(() => useSession.getState().notify('本机快照未能清除，请检查浏览器存储。'));
-    setQueue(false); setLyrics(false); setAdding(null); setMenu(false); setPanelOverlay(false); navigate('/');
+    setPanelMode('none'); setLyrics(false); setAdding(null); setMenu(false); setPanelOverlay(false); navigate('/');
     leaving.current = false;
   };
   useEffect(() => {
     if (!api) return;
     return queryClient.getQueryCache().subscribe((event) => {
       if (event.type === 'updated' && event.query.state.error instanceof ApiError && event.query.state.error.code === 40) {
-        player.persist(); player.logout(); disconnectUserSync(); void api.logout().catch(() => {}); api.dispose(); queryClient.cancelQueries(); queryClient.clear();
+        player.persist(); player.logout(); disconnectDeviceSession(); disconnectUserSync(); void api.logout().catch(() => {}); api.dispose(); queryClient.cancelQueries(); queryClient.clear();
         useSession.getState().setSession(null); useSession.getState().notify('认证已失效，请重新连接。');
       }
     });
@@ -91,8 +93,8 @@ export default function App() {
     };
     window.addEventListener('keydown', handle); return () => window.removeEventListener('keydown', handle);
   }, [api, prefs.shortcuts, navigate]);
-  function openQueue() { queueTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; setQueue(true); setMenu(false); if (mobile) return; if (compactPanel) setPanelOverlay(true); else prefs.update({ sidePanel: true }); }
-  function toggleQueue() { if (queue && (mobile || panelVisible)) setQueue(false); else openQueue(); }
+  function openPanelMode(mode: 'queue' | 'devices') { panelTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; setPanelMode(mode); setMenu(false); if (mobile) return; if (compactPanel) setPanelOverlay(true); else prefs.update({ sidePanel: true }); }
+  function togglePanelMode(mode: 'queue' | 'devices') { if (panelMode === mode && (mobile || panelVisible)) setPanelMode('none'); else openPanelMode(mode); }
   if (!api) return <Login />;
   return <div style={{ '--panel-width': panelWidthCss(prefs.panelWidth) } as CSSProperties} className={`app-shell workspace-shell ${!mobile && !compactPanel && prefs.sidePanel ? 'with-now-panel' : ''} ${!mobile && panelOverlay ? 'panel-overlay-open' : ''}`}>
     <WorkspaceHeader identity={api.identity} username={api.username} menuOpen={menu} panelOpen={panelVisible} toggleMenu={() => { setPanelOverlay(false); setMenu(!menu); }} togglePanel={() => { setMenu(false); if (compactPanel) setPanelOverlay(!panelOverlay); else prefs.update({sidePanel:!prefs.sidePanel}); }} logout={() => logout(false)} />
@@ -105,10 +107,11 @@ export default function App() {
       <Route path="/recommendations" element={<Suspense fallback={<div className="loading" role="status">正在打开推荐…</div>}><Recommendations /></Suspense>} />
     </Routes></main><ContentScrollbar viewport={contentRef} scope={JSON.stringify([location.key, library.libraryId])} /></div>
     {!mobile && !compactPanel && prefs.sidePanel && <PanelResizeHandle />}{!mobile && panelOverlay && <button className="panel-scrim" aria-label="关闭播放侧栏遮罩" onClick={() => setPanelOverlay(false)} />}
-    {!mobile && (prefs.sidePanel || panelOverlay) && <NowPlayingPanel queueOpen={queue && panelVisible} queueTrigger={queueTrigger} closeQueue={() => setQueue(false)} openQueue={openQueue} openPlayer={() => currentId && setLyrics(true)} onClose={() => { setQueue(false); if (compactPanel) setPanelOverlay(false); else prefs.update({sidePanel:false}); }} />}
-    <div inert={mobile && menu || panelOverlay}><PlayerBar mobile={mobile} queueOpen={queue && (mobile || panelVisible)} openQueue={toggleQueue} openLyrics={() => currentId && setLyrics(true)} /></div>
-    {mobile && queue && <MobileQueueSheet onClose={() => setQueue(false)} />}
-    {lyrics && <Suspense fallback={null}><LyricsPlayer onClose={() => setLyrics(false)} addToPlaylist={setAdding} /></Suspense>}{adding && <AddToPlaylist track={adding} onClose={() => setAdding(null)} />}
+    {!mobile && (prefs.sidePanel || panelOverlay) && <NowPlayingPanel overlayMode={panelVisible ? panelMode : 'none'} overlayTrigger={panelTrigger} closeOverlay={() => setPanelMode('none')} openQueue={() => openPanelMode('queue')} openPlayer={() => currentId && setLyrics(true)} onClose={() => { setPanelMode('none'); if (compactPanel) setPanelOverlay(false); else prefs.update({sidePanel:false}); }} />}
+    <div inert={mobile && menu || panelOverlay}><PlayerBar mobile={mobile} queueOpen={panelMode === 'queue' && (mobile || panelVisible)} devicesOpen={panelMode === 'devices' && (mobile || panelVisible)} openQueue={() => togglePanelMode('queue')} openDevices={() => togglePanelMode('devices')} openLyrics={() => currentId && setLyrics(true)} /></div>
+    {mobile && panelMode === 'queue' && <MobileQueueSheet onClose={() => setPanelMode('none')} />}
+    {mobile && panelMode === 'devices' && <MobileConnectSheet onClose={() => setPanelMode('none')} />}
+    {lyrics && <Suspense fallback={null}><LyricsPlayer onClose={() => setLyrics(false)} addToPlaylist={setAdding} openDevices={() => openPanelMode('devices')} /></Suspense>}{adding && <AddToPlaylist track={adding} onClose={() => setAdding(null)} />}
     {notice && <div className="toast" role="status">{notice}<IconButton label="关闭提示" onClick={() => useSession.getState().notify('')}><X size={17} /></IconButton></div>}
   </div>;
 }

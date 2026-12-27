@@ -3,8 +3,12 @@ import { ApiError, type MusicApi } from '../../api/client';
 import type { HistoryEntry, PlaybackSource, PlayerSnapshot, QueueEntry, Track } from '../../domain/models';
 import { entriesFor, moveEntry, nextEntry, samePlaybackSource, shouldScrobble, shuffled } from '../../domain/queue';
 import { isPlaybackSource, isSourceIndex, mergeHistory, samePlaybackQueue } from '../../domain/userData';
+import type { ConnectCommand, ConnectPlaybackState } from '../../domain/connect';
 import { readProfile, saveProfile } from '../../storage/local';
 import { registerPlaybackBridge } from '../../storage/playbackBridge';
+import {
+  isControllingRemote, publishPlaybackToConnect, registerConnectPlayer, sendConnectCommandFromPlayer,
+} from '../../storage/connectBridge';
 import { useSession } from '../../state/session';
 import { createId } from '../../domain/ids';
 import { usePreferences } from '../../state/preferences';
@@ -54,6 +58,13 @@ class PlayerEngine {
   #bufferTimer: ReturnType<typeof setTimeout> | undefined;
   #retryAttempts = 0;
   #occurrenceEntryId: string | null = null;
+  #remoteMode = false;
+  #remotePosition = 0;
+  #remoteReceivedAt = 0;
+  #remoteTicker: ReturnType<typeof setInterval> | undefined;
+  #lastConnectBroadcast = 0;
+  #suppressConnect = false;
+  #executingRemoteCommand = false;
   #fadeDuration() {
     const value = usePreferences.getState().fadeDurationMs;
     return usePlayer.getState().volumeSupported && Number.isFinite(value) ? Math.max(0, Math.min(2000, value)) : 0;
@@ -83,11 +94,46 @@ class PlayerEngine {
     } else {
       this.#intent = false;
       update({ status: 'error', error: `${message}${retryable ? '自动重试已停止，请检查连接后点击播放重试。' : ''}` });
-      this.#audio?.pause(); this.#fade?.reset(); this.#media(); this.persist();
+      this.#audio?.pause(); this.#fade?.reset(); this.#media(); this.persist(); this.#publishConnect(false);
     }
   }
+  #controllingRemote() {
+    return !this.#executingRemoteCommand && Boolean(this.#api && isControllingRemote(this.#api.identity));
+  }
+  #stopRemoteTicker() {
+    clearInterval(this.#remoteTicker);
+    this.#remoteTicker = undefined;
+  }
+  #connectState(): ConnectPlaybackState {
+    const s = usePlayer.getState();
+    return {
+      entries: s.entries,
+      currentId: s.currentId,
+      status: s.status,
+      position: this.currentTime(),
+      duration: s.duration,
+      repeat: s.repeat,
+      shuffle: s.shuffle,
+      ...(s.shuffle ? { originalOrder: this.#orderedEntries(s.entries).map((e) => e.entryId) } : {}),
+      updatedAt: Date.now(),
+    };
+  }
+  #publishConnect(claimActive = false) {
+    if (!this.#api || this.#suppressConnect || this.#remoteMode) return;
+    this.#lastConnectBroadcast = Date.now();
+    publishPlaybackToConnect(this.#api.identity, this.#connectState(), claimActive);
+  }
   connectedTo(api: MusicApi) { return this.#api === api; }
-  currentTime() { return this.#source && this.#audio ? this.#audio.currentTime : usePlayer.getState().position; }
+  currentTime() {
+    if (this.#remoteMode) {
+      const state = usePlayer.getState();
+      if (state.status !== 'playing') return state.position;
+      const elapsed = Math.max(0, (Date.now() - this.#remoteReceivedAt) / 1000);
+      const next = this.#remotePosition + elapsed;
+      return state.duration > 0 ? Math.min(state.duration, next) : next;
+    }
+    return this.#source && this.#audio ? this.#audio.currentTime : usePlayer.getState().position;
+  }
   preview(direction: 'next' | 'previous') {
     const state = usePlayer.getState(); let id: string | null | undefined;
     if (direction === 'next') id = nextEntry(state.entries, state.currentId, state.repeat);
@@ -109,6 +155,7 @@ class PlayerEngine {
       update({ duration: Number.isFinite(audio.duration) ? audio.duration : currentEntry()?.track.duration ?? 0 });
       if (this.#resume > 0) { const resume = this.#seekTarget(this.#resume); try { audio.currentTime = resume; this.#previousTime = resume; update({ position: resume }); } catch { useSession.getState().notify('此音频无法恢复到上次位置，请手动定位。'); } this.#resume = 0; }
       if (!this.#intent) update({ status: 'paused' });
+      this.#publishConnect(false);
     });
     audio.addEventListener('playing', () => {
       if (!active()) return;
@@ -116,16 +163,16 @@ class PlayerEngine {
       this.#cancelRecovery();
       update({ status: 'playing', error: '' }); this.#media();
       if (this.#fade && this.#fade.gain < 1 && !this.#endingFade) void this.#fade.ramp(1, this.#fadeDuration());
-      this.#lastSave = Date.now(); this.persist();
+      this.#lastSave = Date.now(); this.persist(); this.#publishConnect(true);
       this.#stateReport(true);
       if (!this.#announced) { this.#announced = true; this.#report(false); }
     });
     audio.addEventListener('pause', () => {
       if (!active() || !audio.paused || audio.ended || this.#retryTimer !== undefined || usePlayer.getState().status === 'error') return;
       this.#intent = false; this.#cancelRecovery(); this.#fade?.reset();
-      update({ status: 'paused' }); this.#media(); this.persist(); this.#stateReport(true);
+      update({ status: 'paused' }); this.#media(); this.persist(); this.#publishConnect(false); this.#stateReport(true);
     });
-    for (const event of ['waiting', 'stalled']) audio.addEventListener(event, () => { if (active() && this.#intent) { update({ status: 'buffering' }); this.#watchBuffer(); this.#stateReport(true, 'paused'); } });
+    for (const event of ['waiting', 'stalled']) audio.addEventListener(event, () => { if (active() && this.#intent) { update({ status: 'buffering' }); this.#watchBuffer(); this.#publishConnect(false); this.#stateReport(true, 'paused'); } });
     audio.addEventListener('seeking', () => { this.#previousTime = audio.currentTime; });
     audio.addEventListener('seeked', () => { this.#previousTime = audio.currentTime; if (active()) update({ position: audio.currentTime }); });
     audio.addEventListener('timeupdate', () => {
@@ -141,6 +188,7 @@ class PlayerEngine {
       }
       if (shouldScrobble(this.#listened, usePlayer.getState().duration)) this.#submit();
       if (Date.now() - this.#lastSave > 5000) { this.#lastSave = Date.now(); this.persist(); this.#media(); }
+      if (Date.now() - this.#lastConnectBroadcast > 15000) this.#publishConnect(false);
       this.#stateReport(false);
     });
     audio.addEventListener('ended', () => { if (active()) { if (shouldScrobble(this.#listened, usePlayer.getState().duration, true)) this.#submit(); this.#stateReport(true, 'stopped'); this.next(true); } });
@@ -197,7 +245,7 @@ class PlayerEngine {
     return saved.entries.slice(0, 5000).map((e) => ({ entryId: e.entryId, track: e.track, ...(isPlaybackSource(e.source) ? { source: e.source, ...(isSourceIndex(e.sourceIndex) ? { sourceIndex: e.sourceIndex } : {}) } : {}) }));
   }
   isActiveFor(identity: string) {
-    return this.#api?.identity === identity && (this.#intent || ['playing', 'loading', 'buffering'].includes(usePlayer.getState().status));
+    return !this.#remoteMode && this.#api?.identity === identity && (this.#intent || ['playing', 'loading', 'buffering'].includes(usePlayer.getState().status));
   }
   persistFor(identity: string) {
     if (this.isActiveFor(identity)) { this.#lastSave = Date.now(); this.persist(); }
@@ -230,7 +278,7 @@ class PlayerEngine {
     return true;
   }
   logout() {
-    this.#cancelRecovery(); this.#fade?.cancel();
+    this.#cancelRecovery(); this.#fade?.cancel(); this.#stopRemoteTicker(); this.#remoteMode = false;
     this.#stateReport(true, 'stopped');
     this.#generation++; this.#intent = false; this.#source = ''; this.#sourceExpires = 0; this.#api = null;
     this.#audio?.pause(); this.#audio?.removeAttribute('src'); this.#audio?.load();
@@ -239,6 +287,102 @@ class PlayerEngine {
     update({ ...initial, entries: [], history: [] });
     this.#fade?.reset(); this.#retryAttempts = 0; this.#occurrenceEntryId = null;
     if ('mediaSession' in navigator) { navigator.mediaSession.metadata = null; navigator.mediaSession.playbackState = 'none'; }
+  }
+  applyRemoteDisplay(identity: string, playback: ConnectPlaybackState, receivedAt: number) {
+    if (this.#api?.identity !== identity) return;
+    if (this.#source || this.#intent) {
+      this.#cancelRecovery(); this.#fade?.cancel();
+      this.#generation++; this.#intent = false; this.#source = ''; this.#sourceExpires = 0; this.#endingFade = false;
+      this.#audio?.pause(); this.#audio?.removeAttribute('src'); this.#audio?.load();
+      this.#fade?.reset();
+    }
+    const entries = this.#normalizeEntries({ version: 1, entries: playback.entries, currentId: playback.currentId, position: playback.position, repeat: playback.repeat, volume: usePlayer.getState().volume, shuffle: playback.shuffle, originalOrder: playback.originalOrder });
+    const currentId = entries.some((e) => e.entryId === playback.currentId) ? playback.currentId : entries[0]?.entryId ?? null;
+    this.#originalOrder = this.#restoreOrder(entries, playback.originalOrder);
+    this.#remoteMode = true;
+    this.#remotePosition = playback.position;
+    this.#remoteReceivedAt = receivedAt;
+    this.#resume = playback.position;
+    this.#previousTime = playback.position;
+    update({
+      entries, currentId, status: playback.status, position: playback.position,
+      duration: playback.duration || entries.find((e) => e.entryId === currentId)?.track.duration || 0,
+      repeat: playback.repeat, shuffle: playback.shuffle, error: '', undo: null,
+    });
+    this.#stopRemoteTicker();
+    if (playback.status === 'playing') {
+      this.#remoteTicker = setInterval(() => {
+        if (!this.#remoteMode || usePlayer.getState().status !== 'playing') { this.#stopRemoteTicker(); return; }
+        update({ position: this.currentTime() });
+      }, 250);
+    }
+  }
+  clearRemoteDisplay(identity: string) {
+    if (this.#api?.identity !== identity) return;
+    this.#remoteMode = false;
+    this.#stopRemoteTicker();
+  }
+  deactivateForRemote(identity: string) {
+    if (this.#api?.identity !== identity) return;
+    this.#suppressConnect = true;
+    try { this.pause(true); } finally { this.#suppressConnect = false; }
+  }
+  acceptTransfer(identity: string, playback: ConnectPlaybackState | null, play: boolean) {
+    if (this.#api?.identity !== identity) return;
+    this.#remoteMode = false; this.#stopRemoteTicker();
+    if (!playback) {
+      if (play && currentEntry()) this.play();
+      else this.#publishConnect(true);
+      return;
+    }
+    const entries = this.#normalizeEntries({ version: 1, entries: playback.entries, currentId: playback.currentId, position: playback.position, repeat: playback.repeat, volume: usePlayer.getState().volume, shuffle: playback.shuffle, originalOrder: playback.originalOrder });
+    const currentId = entries.some((e) => e.entryId === playback.currentId) ? playback.currentId : entries[0]?.entryId ?? null;
+    const position = Number.isFinite(playback.position) ? Math.max(0, playback.position) : 0;
+    this.#originalOrder = this.#restoreOrder(entries, playback.originalOrder);
+    this.#back = []; this.#insertCursor = null; this.#occurrenceEntryId = null; this.#retryAttempts = 0;
+    this.#resume = position; this.#previousTime = position;
+    update({
+      entries, currentId, shuffle: playback.shuffle, position,
+      duration: playback.duration || entries.find((e) => e.entryId === currentId)?.track.duration || 0,
+      repeat: playback.repeat, error: '', undo: null,
+      status: currentId ? (play ? 'loading' : 'paused') : 'idle',
+    });
+    this.persist();
+    if (currentId && play) {
+      void this.load(true, position, false);
+    } else {
+      this.#cancelRecovery(); this.#fade?.cancel();
+      this.#generation++; this.#intent = false; this.#source = ''; this.#sourceExpires = 0;
+      this.#audio?.pause(); this.#audio?.removeAttribute('src'); this.#audio?.load();
+      this.#fade?.reset(); this.#media(); this.#publishConnect(true);
+    }
+  }
+  captureLocalPlayback(identity: string): ConnectPlaybackState | null {
+    if (this.#api?.identity !== identity) return null;
+    return this.#connectState();
+  }
+  executeRemoteCommand(identity: string, command: ConnectCommand) {
+    if (this.#api?.identity !== identity) return;
+    this.#remoteMode = false; this.#stopRemoteTicker();
+    this.#executingRemoteCommand = true;
+    try {
+      switch (command.type) {
+        case 'play': this.play(); break;
+        case 'pause': this.pause(); break;
+        case 'toggle': this.toggle(); break;
+        case 'next': this.next(); break;
+        case 'previous': this.previous(); break;
+        case 'seek': this.seek(command.position); break;
+        case 'select': this.select(command.entryId); break;
+        case 'replace': this.replace(command.tracks, command.index, { source: command.source, shuffle: command.shuffle }); break;
+        case 'append': this.append(command.tracks, command.next, command.source, command.sourceIndices); break;
+        case 'move': this.move(command.from, command.to); break;
+        case 'remove': this.remove(command.entryId); break;
+        case 'repeat': this.repeat(); break;
+        case 'shuffle': this.shuffle(); break;
+        case 'restoreQueue': this.restoreQueue(command.snapshot); break;
+      }
+    } finally { this.#executingRemoteCommand = false; }
   }
   #restoreOrder(entries: QueueEntry[], order?: string[]) {
     const ids = new Set(entries.map((e) => e.entryId));
@@ -254,6 +398,10 @@ class PlayerEngine {
   }
   replace(tracks: Track[], index = 0, options: { source?: PlaybackSource; shuffle?: boolean } = {}) {
     if (!tracks.length) return;
+    if (this.#controllingRemote()) {
+      sendConnectCommandFromPlayer(this.#api!.identity, { type: 'replace', tracks, index, ...(options.source ? { source: options.source } : {}), ...(options.shuffle !== undefined ? { shuffle: options.shuffle } : {}) });
+      return;
+    }
     const s = usePlayer.getState(); const snapshot = this.#snapshot();
     const ordered = s.shuffle ? this.#orderedEntries(s.entries) : s.entries;
     const sameTracks = tracks.length === ordered.length && tracks.every((track, i) => track.id === ordered[i].track.id);
@@ -272,26 +420,37 @@ class PlayerEngine {
     return snapshot;
   }
   restoreQueue(snapshot: QueueSnapshot) {
+    if (this.#controllingRemote()) { sendConnectCommandFromPlayer(this.#api!.identity, { type: 'restoreQueue', snapshot }); return; }
     this.#originalOrder = this.#restoreOrder(snapshot.entries, snapshot.originalOrder);
     update({ entries: snapshot.entries, currentId: snapshot.currentId, position: snapshot.position, shuffle: snapshot.shuffle === true, undo: null }); this.#resume = snapshot.position; this.#back = [];
     if (snapshot.currentId) this.load(false, snapshot.position); else { this.#cancelRecovery(); this.#fade?.cancel(); this.#generation++; this.#intent = false; this.#source = ''; this.#sourceExpires = 0; this.#audio?.pause(); this.#audio?.removeAttribute('src'); this.#fade?.reset(); update({ status: 'idle' }); this.#media(); }
-    this.persist();
+    this.persist(); this.#publishConnect(false);
   }
   append(tracks: Track[], next = false, source?: PlaybackSource, sourceIndices?: readonly number[]) {
+    if (!tracks.length) return;
+    if (this.#controllingRemote()) {
+      sendConnectCommandFromPlayer(this.#api!.identity, { type: 'append', tracks, next, ...(source ? { source } : {}), ...(sourceIndices ? { sourceIndices: [...sourceIndices] } : {}) });
+      return;
+    }
     const s = usePlayer.getState(); const additions = entriesFor(tracks, source, sourceIndices ?? []);
     if (!additions.length) return;
     const after = next ? s.entries.findIndex((e) => e.entryId === (this.#insertCursor ?? s.currentId)) : -1;
     const entries = [...s.entries]; entries.splice(next ? Math.max(0, after + 1) : entries.length, 0, ...additions);
     if (next) this.#insertCursor = additions.at(-1)!.entryId;
-    update({ entries, currentId: s.currentId ?? entries[0].entryId, status: s.currentId ? s.status : 'paused' }); this.persist();
+    update({ entries, currentId: s.currentId ?? entries[0].entryId, status: s.currentId ? s.status : 'paused' }); this.persist(); this.#publishConnect(false);
   }
   select(entryId: string) {
     if (!usePlayer.getState().entries.some((e) => e.entryId === entryId)) return;
+    if (this.#controllingRemote()) { sendConnectCommandFromPlayer(this.#api!.identity, { type: 'select', entryId }); return; }
     if (usePlayer.getState().currentId) this.#back.push(usePlayer.getState().currentId!);
     update({ currentId: entryId }); this.load(true);
   }
-  move(from: number, to: number) { update({ entries: moveEntry(usePlayer.getState().entries, from, to) }); this.persist(); }
+  move(from: number, to: number) {
+    if (this.#controllingRemote()) { sendConnectCommandFromPlayer(this.#api!.identity, { type: 'move', from, to }); return; }
+    update({ entries: moveEntry(usePlayer.getState().entries, from, to) }); this.persist(); this.#publishConnect(false);
+  }
   remove(entryId: string) {
+    if (this.#controllingRemote()) { sendConnectCommandFromPlayer(this.#api!.identity, { type: 'remove', entryId }); return; }
     const s = usePlayer.getState(); const index = s.entries.findIndex((e) => e.entryId === entryId);
     const entries = s.entries.filter((e) => e.entryId !== entryId); update({ entries });
     if (entryId === s.currentId) {
@@ -299,7 +458,7 @@ class PlayerEngine {
       const intent = this.#intent; update({ currentId: next?.entryId ?? null });
       if (next) this.load(intent); else { this.#cancelRecovery(); this.#fade?.cancel(); this.#generation++; this.#intent = false; this.#source = ''; this.#sourceExpires = 0; this.#audio?.pause(); this.#audio?.removeAttribute('src'); this.#fade?.reset(); update({ status: 'idle', position: 0, duration: 0 }); this.#media(); }
     }
-    this.persist();
+    this.persist(); this.#publishConnect(false);
   }
   async load(play: boolean, resume = 0, recovering = false) {
     const entry = currentEntry(); if (!entry || !this.#api) return;
@@ -328,18 +487,19 @@ class PlayerEngine {
     this.#source = location.url; this.#sourceExpires = location.expiresAt ?? 0;
     audio.src = this.#source; audio.load(); this.#media(); this.#stateReport(true, 'starting');
     this.#watchBuffer();
-    if (play && this.#intent) await this.#start(generation); this.persist();
+    if (play && this.#intent) await this.#start(generation); this.persist(); this.#publishConnect(play);
   }
   async #start(generation: number) {
     this.#channel?.postMessage({ action: 'play', identity: this.#api?.identity, tabId: this.#tabId });
     try { await this.#audio!.play(); } catch (error) {
       if (generation !== this.#generation || !this.#intent) return;
       const blocked = error instanceof DOMException && error.name === 'NotAllowedError';
-      if (blocked) { this.#cancelRecovery(); this.#intent = false; update({ status: 'blocked', error: '浏览器需要你点击播放以继续。' }); }
+      if (blocked) { this.#cancelRecovery(); this.#intent = false; update({ status: 'blocked', error: '浏览器需要你点击播放以继续。' }); this.#publishConnect(false); }
       else this.#failed('播放未成功，请检查连接或切换兼容模式。', this.#audio?.error?.code === 2);
     }
   }
   play() {
+    if (this.#controllingRemote()) { sendConnectCommandFromPlayer(this.#api!.identity, { type: 'play' }); return; }
     if (!currentEntry()) return;
     const failed = usePlayer.getState().status === 'error';
     if (failed) this.#retryAttempts = 0;
@@ -349,28 +509,34 @@ class PlayerEngine {
     this.#endingFade = false; this.#intent = true;
     // Cancelling a pause fade may leave the element playing: play() then emits no new playing event.
     if (this.#audio && !this.#audio.paused) {
-      update({ status: 'playing', error: '' }); this.#media();
+      update({ status: 'playing', error: '' }); this.#media(); this.#publishConnect(true);
       if (this.#fade && this.#fade.gain < 1) void this.#fade.ramp(1, this.#fadeDuration());
     } else this.#watchBuffer();
     this.#start(this.#generation);
   }
   pause(immediate = false) {
+    if (!immediate && this.#controllingRemote()) { sendConnectCommandFromPlayer(this.#api!.identity, { type: 'pause' }); return; }
     this.#intent = false; this.#cancelRecovery(); this.#fade?.cancel();
-    const finish = () => { this.#audio?.pause(); this.#fade?.reset(); update({ status: currentEntry() ? 'paused' : 'idle', error: '' }); this.#media(); this.persist(); };
+    const finish = () => { this.#audio?.pause(); this.#fade?.reset(); update({ status: currentEntry() ? 'paused' : 'idle', error: '' }); this.#media(); this.persist(); this.#publishConnect(false); };
     update({ status: currentEntry() ? 'paused' : 'idle', error: '' });
     if (!immediate && this.#audio && !this.#audio.paused && this.#source && this.#fadeDuration() > 0) {
       const generation = this.#generation;
       void this.#fade!.ramp(0, this.#fadeDuration()).then((completed) => { if (completed && generation === this.#generation && !this.#intent) finish(); });
     } else finish();
   }
-  toggle() { if (this.#intent) this.pause(); else this.play(); }
+  toggle() {
+    if (this.#controllingRemote()) { sendConnectCommandFromPlayer(this.#api!.identity, { type: 'toggle' }); return; }
+    if (this.#intent) this.pause(); else this.play();
+  }
   next(natural = false) {
+    if (!natural && this.#controllingRemote()) { sendConnectCommandFromPlayer(this.#api!.identity, { type: 'next' }); return; }
     const s = usePlayer.getState(); const id = nextEntry(s.entries, s.currentId, s.repeat, natural);
     if (!id) { this.pause(); return; }
     if (s.currentId && id !== s.currentId) this.#back.push(s.currentId);
     update({ currentId: id }); this.load(true);
   }
   previous() {
+    if (this.#controllingRemote()) { sendConnectCommandFromPlayer(this.#api!.identity, { type: 'previous' }); return; }
     if (usePlayer.getState().position > 3) { this.seek(0); return; }
     const s = usePlayer.getState(); let id = this.#back.pop();
     while (id && !s.entries.some((e) => e.entryId === id)) id = this.#back.pop();
@@ -378,11 +544,20 @@ class PlayerEngine {
     if (id) { update({ currentId: id }); this.load(true); }
   }
   seek(value: number) {
-    const audio = this.#audio; const duration = usePlayer.getState().duration;
-    if (!audio || !duration || !Number.isFinite(value)) return;
+    const duration = usePlayer.getState().duration;
+    if (!duration || !Number.isFinite(value)) return;
+    if (this.#controllingRemote()) {
+      const target = Math.max(0, Math.min(value, duration));
+      this.#remotePosition = target; this.#remoteReceivedAt = Date.now();
+      update({ position: target });
+      sendConnectCommandFromPlayer(this.#api!.identity, { type: 'seek', position: target });
+      return;
+    }
+    const audio = this.#audio;
+    if (!audio) return;
     const target = this.#seekTarget(value);
     this.#endingFade = false; if (this.#intent) { this.#fade?.cancel(); this.#fade?.reset(); }
-    try { audio.currentTime = target; this.#previousTime = target; update({ position: target }); this.persist(); } catch { useSession.getState().notify('此音频暂时无法定位到该位置。'); }
+    try { audio.currentTime = target; this.#previousTime = target; update({ position: target }); this.persist(); this.#publishConnect(false); } catch { useSession.getState().notify('此音频暂时无法定位到该位置。'); }
   }
   #seekTarget(value: number) {
     const target = Math.max(0, Math.min(value, usePlayer.getState().duration || value));
@@ -403,12 +578,16 @@ class PlayerEngine {
       this.#fade?.apply();
     }
   }
-  repeat() { const modes = ['off', 'all', 'one'] as const; update({ repeat: modes[(modes.indexOf(usePlayer.getState().repeat) + 1) % 3] }); this.persist(); }
+  repeat() {
+    if (this.#controllingRemote()) { sendConnectCommandFromPlayer(this.#api!.identity, { type: 'repeat' }); return; }
+    const modes = ['off', 'all', 'one'] as const; update({ repeat: modes[(modes.indexOf(usePlayer.getState().repeat) + 1) % 3] }); this.persist(); this.#publishConnect(false);
+  }
   shuffle() {
+    if (this.#controllingRemote()) { sendConnectCommandFromPlayer(this.#api!.identity, { type: 'shuffle' }); return; }
     const s = usePlayer.getState();
     if (!s.shuffle) { this.#originalOrder = s.entries.map((e) => e.entryId); update({ entries: shuffled(s.entries, s.currentId), shuffle: true }); }
     else { update({ entries: this.#orderedEntries(s.entries), shuffle: false }); this.#originalOrder = []; }
-    this.persist();
+    this.persist(); this.#publishConnect(false);
   }
   mode(mode: 'original' | 'compatible') { update({ mode }); if (currentEntry() && this.#source) { this.#retryAttempts = 0; this.load(this.#intent, usePlayer.getState().position, true); } }
   persist() {
@@ -460,5 +639,13 @@ registerPlaybackBridge({
   persistNow: (identity) => player.persistFor(identity),
   applyHistory: (identity, history) => player.syncRemoteHistory(identity, history),
   applyQueue: (identity, queue) => player.syncRemoteQueue(identity, queue),
+});
+registerConnectPlayer({
+  applyRemoteDisplay: (identity, playback, receivedAt) => player.applyRemoteDisplay(identity, playback, receivedAt),
+  clearRemoteDisplay: (identity) => player.clearRemoteDisplay(identity),
+  executeRemoteCommand: (identity, command) => player.executeRemoteCommand(identity, command),
+  deactivateForRemote: (identity) => player.deactivateForRemote(identity),
+  acceptTransfer: (identity, playback, play) => player.acceptTransfer(identity, playback, play),
+  captureLocalPlayback: (identity) => player.captureLocalPlayback(identity),
 });
 if (import.meta.hot) import.meta.hot.dispose(() => { player.persist(); player.logout(); });
