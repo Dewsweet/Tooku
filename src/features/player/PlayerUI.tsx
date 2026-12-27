@@ -171,7 +171,7 @@ export function PlayerBar({ openQueue, openDevices, openLyrics, queueOpen = fals
     <ConnectRemoteBanner onOpen={openDevices} />
     <div className="dock-track" {...trackSwipe}>{mobile ? <><div className="dock-swipe-panel dock-swipe-current">{currentTrack}</div>{previousPreview && <SwipeTrackPreview entry={previousPreview} direction="previous" />}{nextPreview && <SwipeTrackPreview entry={nextPreview} direction="next" />}</> : <>{currentTrack}<Favorite track={current?.track} compact /></>}</div>
     {!mobile && <div className="player-center"><Transport /><Progress /></div>}
-    <div className="player-right">{mobile && <Favorite track={current?.track} compact />}<IconButton label={`播放队列，${state.entries.length} 首`} aria-pressed={queueOpen} onClick={openQueue}><ListMusic size={21} /></IconButton>{!mobile && <><ConnectDeviceButton open={devicesOpen} onToggle={openDevices} /><Volume /><DesktopLyricsButton track={current?.track} /></>}{mobile ? <PlayPauseButton /> : <FullscreenButton disabled={!current} openPlayer={openLyrics} />}</div>
+    <div className="player-right">{mobile && <Favorite track={current?.track} compact />}<IconButton label={`播放队列，${state.entries.length} 首`} aria-pressed={queueOpen} onClick={openQueue}><ListMusic size={21} /></IconButton><ConnectDeviceButton open={devicesOpen} onToggle={openDevices} />{!mobile && <><Volume /><DesktopLyricsButton track={current?.track} /></>}{mobile ? <PlayPauseButton /> : <FullscreenButton disabled={!current} openPlayer={openLyrics} />}</div>
     {state.error && <div className="player-error" role="alert"><span>{state.error}</span><button onClick={() => player.play()}>重试</button><button onClick={() => player.mode('compatible')}>兼容模式</button></div>}
   </footer>;
 }

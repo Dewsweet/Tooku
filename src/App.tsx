@@ -111,7 +111,7 @@ export default function App() {
     <div inert={mobile && menu || panelOverlay}><PlayerBar mobile={mobile} queueOpen={panelMode === 'queue' && (mobile || panelVisible)} devicesOpen={panelMode === 'devices' && (mobile || panelVisible)} openQueue={() => togglePanelMode('queue')} openDevices={() => togglePanelMode('devices')} openLyrics={() => currentId && setLyrics(true)} /></div>
     {mobile && panelMode === 'queue' && <MobileQueueSheet onClose={() => setPanelMode('none')} />}
     {mobile && panelMode === 'devices' && <MobileConnectSheet onClose={() => setPanelMode('none')} />}
-    {lyrics && <Suspense fallback={null}><LyricsPlayer onClose={() => setLyrics(false)} addToPlaylist={setAdding} openDevices={() => openPanelMode('devices')} /></Suspense>}{adding && <AddToPlaylist track={adding} onClose={() => setAdding(null)} />}
+    {lyrics && <Suspense fallback={null}><LyricsPlayer onClose={() => setLyrics(false)} addToPlaylist={setAdding} /></Suspense>}{adding && <AddToPlaylist track={adding} onClose={() => setAdding(null)} />}
     {notice && <div className="toast" role="status">{notice}<IconButton label="关闭提示" onClick={() => useSession.getState().notify('')}><X size={17} /></IconButton></div>}
   </div>;
 }

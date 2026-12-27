@@ -148,9 +148,9 @@ html:has(dialog[open]) { overflow: hidden; }
 .modal-player .transport.large .play-button:hover { background: var(--accent); box-shadow: none; }
 .modal-player .transport.large .icon-button:not(.play-button) { width: 44px; height: 44px; }
 .modal-player .transport.large .play-button svg { width: 32px; height: 32px; }
-.room-content { --lyric-anchor: .42; height: min(100%, 64dvh, 1160px); min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; animation: panel-in .28s both; }
+.room-content { --lyric-anchor: .32; height: 100%; max-height: min(100%, calc(var(--room-cover-size) + 260px), 1104px); margin-bottom: 24px; min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; animation: panel-in .28s both; }
 .room-lyrics-panel { position: relative; height: 100%; min-height: 0; display: flex; flex-direction: column; }
-.room-lyrics-lines { flex: 1; min-height: 0; position: relative; overflow: auto; overscroll-behavior: contain; scrollbar-width: none; padding: 28px 12px 28px 4px; scroll-behavior: auto; mask-image: linear-gradient(transparent, black 12%, black 85%, transparent); }
+.room-lyrics-lines { flex: 1; min-height: 0; position: relative; overflow: auto; overscroll-behavior: contain; scrollbar-width: none; padding: 28px 12px 28px 4px; scroll-behavior: auto; mask-image: linear-gradient(transparent, black 6%, black 91%, transparent); }
 .room-lyrics-lines[data-synced=true]::before, .room-lyrics-lines[data-synced=true]::after { content: ''; display: block; }
 .room-lyrics-lines[data-synced=true]::before { height: var(--lyric-before, 0px); }
 .room-lyrics-lines[data-synced=true]::after { height: var(--lyric-after, 0px); }
