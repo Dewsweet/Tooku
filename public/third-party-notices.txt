@@ -236,7 +236,7 @@ SOFTWARE.
 
 ---
 
-## react-router 7.18.4
+## react-router 7.18.8
 
 Declared license: MIT
 
@@ -266,7 +266,7 @@ SOFTWARE.
 
 ---
 
-## react-router-dom 7.18.4
+## react-router-dom 7.18.8
 
 Declared license: MIT
 
@@ -324,7 +324,7 @@ SOFTWARE.
 
 ---
 
-## set-cookie-parser 2.7.2
+## set-cookie-parser 2.7.3
 
 Declared license: MIT
 
